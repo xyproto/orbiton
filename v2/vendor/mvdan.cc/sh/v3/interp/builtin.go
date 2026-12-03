@@ -6,19 +6,24 @@ package interp
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/term"
 
 	"mvdan.cc/sh/v3/expand"
+	"mvdan.cc/sh/v3/internal"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -118,7 +123,27 @@ func IsBuiltin(name string) bool {
 	return false
 }
 
-// TODO: atoi is duplicated in the expand package.
+// posixSpecialBuiltins are the ones POSIX calls special, listed by `enable -s`.
+var posixSpecialBuiltins = []string{
+	".", ":", "break", "continue", "eval", "exec", "exit", "export",
+	"readonly", "return", "set", "shift", "source", "times", "trap", "unset",
+}
+
+// declBuiltins are parsed as declaration or let clauses rather than calls,
+// so `enable -n` cannot turn them off.
+var declBuiltins = []string{"declare", "export", "let", "local", "readonly", "typeset"}
+
+// bashBuiltin reports whether bash has a builtin by this name, which `enable` lists.
+// POSIX lists newgrp as a builtin, but bash leaves it to an external program.
+func bashBuiltin(name string) bool {
+	return IsBuiltin(name) && name != "newgrp"
+}
+
+// isBuiltin is like [IsBuiltin], but leaves out the builtins turned off
+// by `enable -n`, which bash then looks up as external commands.
+func (r *Runner) isBuiltin(name string) bool {
+	return IsBuiltin(name) && !r.disabledBuiltins[name]
+}
 
 // atoi is like [strconv.ParseInt](s, 10, 64), but it ignores errors and trims whitespace.
 func atoi(s string) int64 {
@@ -156,12 +181,38 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		exit.code = code
 		return exit
 	}
+	// fatal reports an error like that of an expansion, such as a limit.
+	fatal := func(err error) exitStatus {
+		r.expandErr(fmt.Errorf("%s: %w", name, err))
+		return exit
+	}
+	// checkVar fails the builtin after a variable error, which is
+	// already reported; see [Runner.varErr].
+	checkVar := func(err error) {
+		if err != nil {
+			exit.code = 1
+		}
+	}
+	// The builtin and command builtins jump back here to run another builtin,
+	// as recursing could overflow the stack with a long chain of them.
+dispatch:
 	switch name {
 	case ":", "true":
 	case "false":
 		exit.code = 1
 	case "help":
 		return r.runHelp(args)
+	case "jobs":
+		return r.jobsBuiltin(args)
+	case "kill":
+		return r.killBuiltin(args)
+	case "disown":
+		return r.disownBuiltin(args)
+	case "fg", "bg":
+		// Like a non-interactive Bash, as nothing is ever stopped.
+		return failf(1, "%s: no job control\n", name)
+	case "enable":
+		return r.runEnable(args)
 	case "times":
 		// js/wasm has no per-process CPU accounting at all, so report zeros
 		// in bash's format — shell user/sys, then children user/sys — rather
@@ -170,6 +221,38 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		// ProcessState or syscall.Getrusage. Not urgent; nothing depends on
 		// the values being non-zero.
 		r.out("0m0.000s 0m0.000s\n0m0.000s 0m0.000s\n")
+	case "umask":
+		asCommand, symbolic := false, false
+		fp := flagParser{remaining: args}
+		for fp.more() {
+			switch flag := fp.flag(); flag {
+			case "-p":
+				asCommand = true
+			case "-S":
+				symbolic = true
+			default:
+				return failf(2, "umask: invalid option %q\n", flag)
+			}
+		}
+		if rest := fp.args(); len(rest) > 0 {
+			mask, ok := parseUmask(r.umask, rest[0])
+			if !ok {
+				return failf(1, "umask: %s: invalid mode\n", rest[0])
+			}
+			r.umask = mask
+			if symbolic {
+				r.out(umaskString(mask) + "\n")
+			}
+			break
+		}
+		mode, prefix := fmt.Sprintf("%04o", r.umask), "umask "
+		if symbolic {
+			mode, prefix = umaskString(r.umask), "umask -S "
+		}
+		if !asCommand {
+			prefix = ""
+		}
+		r.out(prefix + mode + "\n")
 	case "exit":
 		switch len(args) {
 		case 0:
@@ -202,57 +285,91 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		default:
 			return failf(2, "usage: shift [n]\n")
 		}
-		if n >= len(r.Params) {
-			r.Params = nil
-		} else {
-			r.Params = r.Params[n:]
+		if n < 0 {
+			return failf(1, "shift: %d: shift count out of range\n", n)
 		}
+		if n > len(r.Params) {
+			// Like Bash, fail silently and leave the parameters alone.
+			exit.code = 1
+			break
+		}
+		r.Params = r.Params[n:]
 	case "unset":
 		vars := true
 		funcs := true
-	unsetOpts:
-		for i, arg := range args {
-			switch arg {
+		nameref := false
+		fp := flagParser{remaining: args}
+		for fp.more() {
+			switch flag := fp.flag(); flag {
 			case "-v":
 				funcs = false
 			case "-f":
 				vars = false
+			case "-n":
+				nameref = true
 			default:
-				args = args[i:]
-				break unsetOpts
+				return failf(2, "unset: invalid option %q\n", flag)
 			}
 		}
+		if !vars && !funcs {
+			return failf(1, "unset: cannot simultaneously unset a function and a variable\n")
+		}
 
-		for _, arg := range args {
-			if name, sub, ok := cutElemSubscript(arg); vars && ok {
-				r.unsetElem(name, sub)
-			} else if vars && r.lookupVar(arg).IsSet() {
-				r.delVar(arg)
+		for _, arg := range fp.args() {
+			if vars && nameref {
+				// Like Bash, -n only unsets namerefs themselves,
+				// but a readonly variable is still an error.
+				if vr := r.lookupVar(arg); vr.Kind == expand.NameRef || vr.ReadOnly {
+					checkVar(r.varErr(r.writeEnv.unset(arg)))
+				}
+			} else if name, sub, ok := cutElemSubscript(arg); vars && ok {
+				checkVar(r.unsetElem(name, sub))
+				if r.stop(ctx) {
+					break // an error in the subscript
+				}
+			} else if vars && r.lookupVar(arg).Declared() {
+				checkVar(r.delVar(arg))
 			} else if _, ok := r.Funcs[arg]; ok && funcs {
+				r.unshareFuncs()
 				delete(r.Funcs, arg)
 			}
 		}
 	case "echo":
 		newline, doExpand := true, false
-	echoOpts:
 		for len(args) > 0 {
-			switch args[0] {
-			case "-n":
-				newline = false
-			case "-e":
-				doExpand = true
-			case "-E": // default
-			default:
-				break echoOpts
+			// Like Bash, an argument is only parsed as flags if all of them are valid.
+			flags, ok := strings.CutPrefix(args[0], "-")
+			if !ok || flags == "" || strings.Trim(flags, "neE") != "" {
+				break
+			}
+			for _, flag := range flags {
+				switch flag {
+				case 'n':
+					newline = false
+				case 'e':
+					doExpand = true
+				case 'E':
+					doExpand = false
+				}
 			}
 			args = args[1:]
+		}
+		if doExpand {
+			// One format for all arguments, so that \c stops all output.
+			format := strings.TrimSuffix(strings.Repeat("%b ", len(args)), " ")
+			if newline {
+				format += "\n"
+			}
+			s, _, err := expand.Format(r.ecfg, format, args)
+			if err != nil {
+				return fatal(err) // the output is too large
+			}
+			r.out(s)
+			break
 		}
 		for i, arg := range args {
 			if i > 0 {
 				r.out(" ")
-			}
-			if doExpand {
-				arg, _, _ = expand.Format(r.ecfg, arg, nil)
 			}
 			r.out(arg)
 		}
@@ -266,7 +383,9 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		format, args := args[0], args[1:]
 		for {
 			s, n, err := expand.Format(r.ecfg, format, args)
-			if err != nil {
+			if _, ok := errors.AsType[internal.FatalError](err); ok {
+				return fatal(err)
+			} else if err != nil {
 				return failf(1, "%v\n", err)
 			}
 			r.out(s)
@@ -348,30 +467,48 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		}
 		if len(args) == 0 {
 			// Note that "wait" without arguments always returns exit status zero.
-			for _, bg := range r.bgProcs {
-				<-bg.done
+			for i := range r.bgProcs {
+				if bg := &r.bgProcs[i]; !bg.hidden {
+					if !waitDone(ctx, bg.done, &exit) {
+						return exit
+					}
+					bg.hidden = true
+				}
 			}
+			for _, done := range r.pipeProcSubsts {
+				if !waitDone(ctx, done, &exit) {
+					return exit
+				}
+			}
+			r.pipeProcSubsts = nil
 			break
 		}
 		for _, arg := range args {
-			arg, ok := strings.CutPrefix(arg, "g")
-			pid := atoi(arg)
-			if !ok || pid <= 0 || pid > int64(len(r.bgProcs)) {
+			var bg *bgProc
+			if strings.HasPrefix(arg, "%") {
+				var err error
+				if bg, err = r.findJob(arg); err != nil {
+					return failf(127, "wait: %v\n", err)
+				}
+			} else if bg, _ = r.lookupBgProc(arg); bg == nil {
 				return failf(1, "wait: pid %s is not a child of this shell\n", arg)
 			}
-			bg := r.bgProcs[pid-1]
-			<-bg.done
+			if !waitDone(ctx, bg.done, &exit) {
+				return exit
+			}
 			exit = *bg.exit
+			bg.hidden = true
 		}
 	case "builtin":
 		if len(args) < 1 {
 			break
 		}
-		if !IsBuiltin(args[0]) {
+		if !r.isBuiltin(args[0]) {
 			exit.code = 1
 			return exit
 		}
-		exit = r.builtin(ctx, pos, args[0], args[1:])
+		name, args = args[0], args[1:]
+		goto dispatch
 	case "type":
 		anyNotFound := false
 		mode := ""
@@ -405,20 +542,10 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 				continue
 			}
 			if als, ok := r.alias[arg]; ok && r.opts[optExpandAliases] {
-				var buf bytes.Buffer
-				if len(als.args) > 0 {
-					printer := syntax.NewPrinter()
-					printer.Print(&buf, &syntax.CallExpr{
-						Args: als.args,
-					})
-				}
-				if als.blank {
-					buf.WriteByte(' ')
-				}
 				if mode == "-t" {
 					r.out("alias\n")
 				} else {
-					r.outf("%s is aliased to `%s'\n", arg, &buf)
+					r.outf("%s is aliased to `%s'\n", arg, als)
 				}
 				continue
 			}
@@ -430,7 +557,7 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 				}
 				continue
 			}
-			if IsBuiltin(arg) {
+			if r.isBuiltin(arg) {
 				if mode == "-t" {
 					r.out("builtin\n")
 				} else {
@@ -463,7 +590,11 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		if err != nil {
 			return failf(1, "eval: %v\n", err)
 		}
-		r.stmts(ctx, file.Stmts)
+		if !r.enterCall(name, &r.evalDepth) {
+			return r.exit
+		}
+		r.scriptStmts(ctx, file.Stmts)
+		r.evalDepth--
 		exit = r.exit
 	case "source", ".":
 		if len(args) < 1 {
@@ -488,6 +619,10 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 			return failf(1, "source: %v\n", err)
 		}
 
+		if !r.enterCall(name, &r.callDepth) {
+			return r.exit
+		}
+
 		// Keep the current versions of some fields we might modify.
 		oldParams := r.Params
 		oldSourceSetParams := r.sourceSetParams
@@ -504,7 +639,7 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		// parameters.
 		r.sourceSetParams = false
 		r.inSource = true // know that we're inside a sourced script.
-		r.stmts(ctx, file.Stmts)
+		r.scriptStmts(ctx, file.Stmts)
 
 		// If we modified the parameters and the sourced file didn't
 		// explicitly set them, we restore the old ones.
@@ -513,6 +648,7 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		}
 		r.sourceSetParams = oldSourceSetParams
 		r.inSource = oldInSource
+		r.callDepth--
 
 		exit = r.exit
 		exit.returning = false
@@ -523,6 +659,12 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		args = args[:len(args)-1]
 		fallthrough
 	case "test":
+		// Like Bash, two arguments must be "!" or a unary operator and a word.
+		if len(args) == 2 {
+			if op := testUnaryOp(args[0]); op == illegalTok || op == syntax.TsParen {
+				return failf(2, "%v: %s: unary operator expected\n", pos, args[0])
+			}
+		}
 		parseErr := false
 		p := testParser{
 			rem: args,
@@ -561,13 +703,14 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 				return failf(2, "command: invalid option %q\n", flag)
 			}
 		}
-		args := fp.args()
+		args = fp.args()
 		if len(args) == 0 {
 			break
 		}
 		if !show {
-			if IsBuiltin(args[0]) {
-				return r.builtin(ctx, pos, args[0], args[1:])
+			if r.isBuiltin(args[0]) {
+				name, args = args[0], args[1:]
+				goto dispatch
 			}
 			r.exec(ctx, pos, args)
 			exit = r.exit
@@ -576,7 +719,7 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		last := uint8(0)
 		for _, arg := range args {
 			last = 0
-			if r.Funcs[arg] != nil || IsBuiltin(arg) {
+			if r.Funcs[arg] != nil || r.isBuiltin(arg) {
 				r.outf("%s\n", arg)
 			} else if path, err := LookPathDir(r.Dir, r.writeEnv, arg); err == nil {
 				r.outf("%s\n", path)
@@ -586,13 +729,7 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		}
 		exit.code = last
 	case "dirs":
-		for i, dir := range slices.Backward(r.dirStack) {
-			r.outf("%s", dir)
-			if i > 0 {
-				r.out(" ")
-			}
-		}
-		r.out("\n")
+		r.printDirs()
 	case "pushd":
 		change := true
 		if len(args) > 0 && args[0] == "-n" {
@@ -619,19 +756,20 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 				exit.code = code
 				return exit
 			}
-			r.builtin(ctx, syntax.Pos{}, "dirs", nil)
+			r.printDirs()
 		case 1:
 			if change {
+				r.dirStack = append(r.dirStack, r.Dir)
 				if code := r.changeDir(ctx, "pushd", args[0]); code != 0 {
+					r.dirStack = r.dirStack[:len(r.dirStack)-1]
 					exit.code = code
 					return exit
 				}
-				r.dirStack = append(r.dirStack, r.Dir)
 			} else {
 				r.dirStack = append(r.dirStack, args[0])
 				swap()
 			}
-			r.builtin(ctx, syntax.Pos{}, "dirs", nil)
+			r.printDirs()
 		default:
 			return failf(2, "pushd: too many arguments\n")
 		}
@@ -657,7 +795,7 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 			} else {
 				r.dirStack[len(r.dirStack)-1] = oldtop
 			}
-			r.builtin(ctx, syntax.Pos{}, "dirs", nil)
+			r.printDirs()
 		default:
 			return failf(2, "popd: invalid argument\n")
 		}
@@ -682,6 +820,8 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		raw := false
 		silent := false
 		readArray := false
+		delim := int('\n')
+		nchars := -1
 		fp := flagParser{remaining: args}
 		for fp.more() {
 			switch flag := fp.flag(); flag {
@@ -691,10 +831,30 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 				raw = true
 			case "-a":
 				readArray = true
-			case "-p":
-				prompt = fp.value()
-				if prompt == "" {
-					return failf(2, "read: -p: option requires an argument\n")
+			case "-p", "-d", "-n", "-N":
+				value, ok := fp.optValue()
+				if !ok {
+					return failf(2, "read: %s: option requires an argument\n", flag)
+				}
+				switch flag {
+				case "-p":
+					prompt = value
+				case "-d":
+					// Like Bash, only the first byte is used,
+					// and an empty delimiter means NUL.
+					delim = 0
+					if value != "" {
+						delim = int(value[0])
+					}
+				case "-n", "-N":
+					n, err := strconv.Atoi(value)
+					if err != nil || n < 0 {
+						return failf(1, "read: invalid number %q\n", value)
+					}
+					nchars = n
+					if flag == "-N" {
+						delim = -1
+					}
 				}
 			default:
 				return failf(2, "read: invalid option %q\n", flag)
@@ -702,9 +862,10 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		}
 
 		args := fp.args()
-		for _, name := range args {
-			if !syntax.ValidName(name) {
-				return failf(2, "read: invalid identifier %q\n", name)
+		for _, arg := range args {
+			if !syntax.ValidName(arg) {
+				exit.code = r.invalidIdent(name, arg)
+				return exit
 			}
 		}
 
@@ -721,26 +882,18 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		if terminal {
 			// Only a terminal echoes what we read, so it is the only case
 			// where we need to read without echoing.
+			// TODO: support -d, -n, and -N here too.
 			line, err = term.ReadPassword(fd)
 		} else {
-			line, err = r.readLine(ctx, raw)
+			line, err = r.readLine(ctx, raw, delim, nchars)
 		}
-		if readArray {
-			// read -a arrayname: split line into fields and assign to indexed array.
-			arrayName := shellReplyVar
-			if len(args) > 0 {
-				arrayName = args[0]
-			}
-			// Use -1 as max to get all fields without joining the last ones.
-			values := expand.ReadFields(r.ecfg, string(line), -1, raw)
-			r.setVar(arrayName, expand.Variable{
-				Set:  true,
-				Kind: expand.Indexed,
-				List: values,
-			})
-		} else if len(args) == 0 {
-			// Bare "read" assigns the whole line to REPLY without any
-			// trimming, only discarding backslash escapes unless raw.
+		if err == errReadTooLarge {
+			return fatal(err)
+		}
+		var values []string
+		if delim < 0 || (len(args) == 0 && !readArray) {
+			// Bare "read" and "read -N" assign the whole input without any
+			// field splitting, only discarding backslash escapes unless raw.
 			val := string(line)
 			if !raw {
 				var sb strings.Builder
@@ -755,15 +908,35 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 				}
 				val = sb.String()
 			}
-			r.setVarString(shellReplyVar, val)
+			values = []string{val}
 		} else {
-			values := expand.ReadFields(r.ecfg, string(line), len(args), raw)
+			n := len(args)
+			if readArray {
+				n = -1 // all fields, without joining the last ones
+			}
+			values = expand.ReadFields(r.ecfg, string(line), n, raw)
+		}
+		switch {
+		case readArray:
+			arrayName := shellReplyVar
+			if len(args) > 0 {
+				arrayName = args[0]
+			}
+			arrayName, _ = r.resolveName(arrayName)
+			checkVar(r.setVar(arrayName, expand.Variable{
+				Set:  true,
+				Kind: expand.Indexed,
+				List: values,
+			}))
+		case len(args) == 0:
+			checkVar(r.setVarString(shellReplyVar, values[0]))
+		default:
 			for i, name := range args {
 				val := ""
 				if i < len(values) {
 					val = values[i]
 				}
-				r.setVarString(name, val)
+				checkVar(r.setVarString(name, val))
 			}
 		}
 
@@ -786,9 +959,10 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 			r.optState = getopts{argidx: optind - 1}
 		}
 		optstr := args[0]
-		name := args[1]
-		if !syntax.ValidName(name) {
-			return failf(2, "getopts: invalid identifier: %q\n", name)
+		varName := args[1]
+		if !syntax.ValidName(varName) {
+			exit.code = r.invalidIdent(name, varName)
+			return exit
 		}
 		args = args[2:]
 		if len(args) == 0 {
@@ -798,7 +972,10 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 
 		opt, optarg, done := r.optState.next(optstr, args)
 
-		r.setVarString(name, string(opt))
+		if r.setVarString(varName, string(opt)) != nil {
+			exit.code = 2
+			return exit
+		}
 		r.delVar("OPTARG")
 		switch {
 		case opt == '?' && diagnostics && !done:
@@ -811,13 +988,14 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 			}
 		}
 		if optind-1 != r.optState.argidx {
-			r.setVarString("OPTIND", strconv.FormatInt(int64(r.optState.argidx+1), 10))
+			r.setVarString("OPTIND", strconv.Itoa(r.optState.argidx+1))
 		}
 
 		exit.oneIf(done)
 
 	case "shopt":
 		mode := ""
+		quiet := false
 		posixOpts := false
 		fp := flagParser{remaining: args}
 		for fp.more() {
@@ -826,7 +1004,9 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 				mode = flag
 			case "-o":
 				posixOpts = true
-			case "-p", "-q":
+			case "-q":
+				quiet = true
+			case "-p":
 				return failf(2, "shopt: unsupported option %q\n", flag)
 			default:
 				return failf(2, "shopt: invalid option %q\n", flag)
@@ -834,6 +1014,10 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 		}
 		args := fp.args()
 		if len(args) == 0 {
+			if quiet {
+				// Querying with no names is a no-op, like in Bash.
+				break
+			}
 			if posixOpts {
 				for i, opt := range &posixOptsTable {
 					r.printOptLine(opt.name, r.opts[i], true)
@@ -845,6 +1029,7 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 			}
 			break
 		}
+		allSet := true
 		for _, arg := range args {
 			opt, supported := (*bool)(nil), true
 			if posixOpts {
@@ -863,24 +1048,23 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 				}
 				*opt = mode == "-s"
 			default: // ""
-				r.printOptLine(arg, *opt, supported)
+				if quiet {
+					// Query the option's current state without printing;
+					// the exit status below is 0 if all are set, 1 otherwise.
+					if !*opt {
+						allSet = false
+					}
+				} else {
+					r.printOptLine(arg, *opt, supported)
+				}
 			}
 		}
+		exit.oneIf(quiet && mode == "" && !allSet)
 		r.updateExpandOpts()
 
 	case "alias":
 		show := func(name string, als alias) {
-			var buf bytes.Buffer
-			if len(als.args) > 0 {
-				printer := syntax.NewPrinter()
-				printer.Print(&buf, &syntax.CallExpr{
-					Args: als.args,
-				})
-			}
-			if als.blank {
-				buf.WriteByte(' ')
-			}
-			r.outf("alias %s='%s'\n", name, &buf)
+			r.outf("alias %s='%s'\n", name, als)
 		}
 
 		if len(args) == 0 {
@@ -912,6 +1096,7 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 				words = append(words, w)
 			}
 
+			r.unshareAlias()
 			if r.alias == nil {
 				r.alias = make(map[string]alias)
 			}
@@ -921,6 +1106,7 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 			}
 		}
 	case "unalias":
+		r.unshareAlias()
 		for _, name := range args {
 			delete(r.alias, name)
 		}
@@ -932,8 +1118,6 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 			switch flag := fp.flag(); flag {
 			case "-l", "-p":
 				return failf(2, "trap: %q: NOT IMPLEMENTED flag\n", flag)
-			case "-":
-				// default signal
 			default:
 				r.errf("trap: %q: invalid option\n", flag)
 				r.errf("trap: usage: trap [-lp] [[arg] signal_spec ...]\n")
@@ -983,10 +1167,11 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 				// Remove the delim from each line read
 				dropDelim = true
 			case "-d":
-				if len(fp.remaining) == 0 {
+				value, ok := fp.optValue()
+				if !ok {
 					return failf(2, "%s: -d: option requires an argument\n", name)
 				}
-				delim = fp.value()
+				delim = value
 				if delim == "" {
 					// Bash sets the delim to an ASCII NUL if provided with an empty
 					// string.
@@ -1004,24 +1189,31 @@ func (r *Runner) builtin(ctx context.Context, pos syntax.Pos, name string, args 
 			arrayName = "MAPFILE"
 		case 1:
 			if !syntax.ValidName(args[0]) {
-				return failf(2, "%s: invalid identifier %q\n", name, args[0])
+				exit.code = r.invalidIdent(name, args[0])
+				return exit
 			}
 			arrayName = args[0]
 		default:
 			return failf(2, "%s: Only one array name may be specified, %v\n", name, args)
 		}
 
-		var vr expand.Variable
-		vr.Kind = expand.Indexed
+		vr := expand.Variable{Set: true, Kind: expand.Indexed}
 		scanner := bufio.NewScanner(r.stdin)
 		scanner.Split(mapfileSplit(delim[0], dropDelim))
+		size := 0
 		for scanner.Scan() {
+			if size += len(scanner.Bytes()); size > internal.MaxExpandSize {
+				return fatal(errReadTooLarge)
+			} else if len(vr.List) > internal.MaxExpandFields {
+				break // [Runner.setVarIn] fails
+			}
 			vr.List = append(vr.List, scanner.Text())
 		}
 		if err := scanner.Err(); err != nil {
 			return failf(2, "%s: unable to read, %v\n", name, err)
 		}
-		r.setVar(arrayName, vr)
+		arrayName, _ = r.resolveName(arrayName)
+		checkVar(r.setVar(arrayName, vr))
 
 	default:
 		return failf(2, "%s: unsupported builtin\n", name)
@@ -1053,22 +1245,44 @@ func mapfileSplit(delim byte, dropDelim bool) bufio.SplitFunc {
 	}
 }
 
+// printDirs prints the directory stack like `dirs`, top first.
+func (r *Runner) printDirs() {
+	for i, dir := range slices.Backward(r.dirStack) {
+		r.out(dir)
+		if i > 0 {
+			r.out(" ")
+		}
+	}
+	r.out("\n")
+}
+
 func (r *Runner) printOptLine(name string, enabled, supported bool) {
-	state := r.optStatusText(enabled)
+	state := optStatusText(enabled)
 	if supported {
 		r.outf("%s\t%s\n", name, state)
 		return
 	}
-	r.outf("%s\t%s\t(%q not supported)\n", name, state, r.optStatusText(!enabled))
+	r.outf("%s\t%s\t(%q not supported)\n", name, state, optStatusText(!enabled))
 }
 
-func (r *Runner) readLine(ctx context.Context, raw bool) ([]byte, error) {
+// errReadTooLarge is like the size limit of an expansion,
+// for builtins which read input into variables.
+var errReadTooLarge = internal.Fatalf("input would exceed %d bytes", internal.MaxExpandSize)
+
+// readLine reads from stdin until delim, or EOF if delim is -1,
+// or until nchars characters if nchars is not negative.
+// Unless raw, it drops line continuations and keeps other escapes.
+func (r *Runner) readLine(ctx context.Context, raw bool, delim, nchars int) ([]byte, error) {
 	if r.stdin == nil {
 		return nil, errors.New("interp: can't read, there's no stdin")
+	}
+	if nchars == 0 {
+		return nil, nil
 	}
 
 	var line []byte
 	esc := false
+	charStart := 0 // where the character being read starts in line
 
 	stopc := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
@@ -1084,23 +1298,37 @@ func (r *Runner) readLine(ctx context.Context, raw bool) ([]byte, error) {
 		}
 	}()
 	for {
+		// Read one byte at a time, so that we don't consume
+		// any input past what we return.
 		var buf [1]byte
 		n, err := r.stdin.Read(buf[:])
 		if n > 0 {
 			b := buf[0]
 			switch {
-			case !raw && b == '\\':
+			case !raw && b == '\\' && !esc:
 				line = append(line, b)
-				esc = !esc
+				charStart = len(line)
+				esc = true
 			case !raw && b == '\n' && esc:
 				// line continuation; drop the trailing backslash
 				line = line[:len(line)-1]
+				charStart = len(line)
 				esc = false
-			case b == '\n':
+			case !esc && int(b) == delim:
 				return line, nil
 			default:
 				line = append(line, b)
 				esc = false
+				// Count characters rather than bytes, like Bash in a UTF-8 locale.
+				if utf8.FullRune(line[charStart:]) {
+					charStart = len(line)
+					if nchars--; nchars == 0 {
+						return line, nil
+					}
+				}
+			}
+			if len(line) > internal.MaxExpandSize {
+				return nil, errReadTooLarge
 			}
 		}
 		if err != nil {
@@ -1110,36 +1338,48 @@ func (r *Runner) readLine(ctx context.Context, raw bool) ([]byte, error) {
 }
 
 func (r *Runner) changeDir(ctx context.Context, cmd, path string) uint8 {
-	if path == "" {
-		r.errf("%s: empty directory path\n", cmd)
+	apath, err := r.checkDir(ctx, path)
+	if err != nil {
+		r.errf("%s: %v\n", cmd, err)
 		return 1
+	}
+	r.setDir(apath)
+	return 0
+}
+
+// checkDir resolves path to an absolute directory which can be changed to.
+func (r *Runner) checkDir(ctx context.Context, path string) (string, error) {
+	if path == "" {
+		return "", errors.New("empty directory path")
 	}
 	apath := r.absPath(path)
-	info, err := r.stat(ctx, apath)
-	if err != nil || !info.IsDir() {
-		r.errf("%s: no such file or directory: %q\n", cmd, path)
-		return 1
+	if info, err := r.stat(ctx, apath); err != nil || !info.IsDir() {
+		return "", fmt.Errorf("no such file or directory: %q", path)
 	}
 	if r.access(ctx, apath, AccessExec) != nil {
-		r.errf("%s: permission denied: %q\n", cmd, path)
-		return 1
+		return "", fmt.Errorf("permission denied: %q", path)
 	}
-	r.Dir = apath
+	return apath, nil
+}
+
+func (r *Runner) setDir(path string) {
+	r.Dir = path
+	r.dirStack[len(r.dirStack)-1] = path // the top is the current directory
 	r.setVarString("OLDPWD", r.envGet("PWD"))
-	r.setVarString("PWD", apath)
-	return 0
+	r.setVarString("PWD", path)
 }
 
 func absPath(dir, path string) string {
 	if path == "" {
 		return ""
 	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(dir, path)
+	ps := internal.PathsFor(dir)
+	if !ps.IsAbs(path) {
+		path = ps.Join(dir, path)
 	}
 	// Note that [filepath.Join] cleans its result, but an already absolute
 	// path needs cleaning too, such as turning "/a/../b" into "/b".
-	return filepath.Clean(path)
+	return ps.Clean(path)
 }
 
 func (r *Runner) absPath(path string) string {
@@ -1151,10 +1391,12 @@ func (r *Runner) absPath(path string) string {
 // It's similar to the getopts implementation, but with some key differences.
 // First, the API is designed for Go loops, making it easier to use directly.
 // Second, it doesn't require the awkward ":ab" syntax that getopts uses.
-// Third, it supports "-a" flags as well as "+a".
+// Third, it supports "+a" flags as well as "-a" when plus is set, which only
+// set and declare need; every other bash builtin takes "+a" as an operand.
 type flagParser struct {
 	current   string
 	remaining []string
+	plus      bool
 }
 
 func (p *flagParser) more() bool {
@@ -1173,8 +1415,9 @@ func (p *flagParser) more() bool {
 		p.remaining = p.remaining[1:]
 		return false
 	}
-	if len(arg) == 0 || (arg[0] != '-' && arg[0] != '+') {
+	if len(arg) < 2 || (arg[0] != '-' && (arg[0] != '+' || !p.plus)) {
 		// The next argument is not a flag.
+		// Like in Bash, this includes a lone dash or plus.
 		return false
 	}
 	// More flags to come.
@@ -1206,6 +1449,19 @@ func (p *flagParser) value() string {
 	return arg
 }
 
+// optValue returns the argument to the last flag, attached or not.
+func (p *flagParser) optValue() (string, bool) {
+	if p.current != "" {
+		value := p.current[1:]
+		p.current = ""
+		return value, true
+	}
+	if len(p.remaining) == 0 {
+		return "", false
+	}
+	return p.value(), true
+}
+
 func (p *flagParser) args() []string { return p.remaining }
 
 type getopts struct {
@@ -1223,6 +1479,10 @@ func (g *getopts) next(optstr string, args []string) (opt rune, optarg string, d
 	}
 
 	opts := arg[1:]
+	if g.runeidx >= len(opts) {
+		// The arguments changed since the last call.
+		g.runeidx = 0
+	}
 	opt = opts[g.runeidx]
 
 	i := strings.IndexRune(optstr, opt)
@@ -1260,9 +1520,138 @@ func (g *getopts) next(optstr string, args []string) (opt rune, optarg string, d
 }
 
 // optStatusText returns a shell option's status text display
-func (r *Runner) optStatusText(status bool) string {
+func optStatusText(status bool) string {
 	if status {
 		return "on"
 	}
 	return "off"
+}
+
+// umaskClause matches one symbolic mode clause, like `u=rwx` or `g+w`.
+var umaskClause = regexp.MustCompile(`^([ugoa]*)([-+=])([rwx]*)$`)
+
+// parseUmask parses a umask operand, either octal or symbolic like
+// `u=rwx,g+w,o-rx`. Symbolic clauses modify the permissions which the
+// current mask leaves on, and an omitted who means `a`. Unlike bash, a
+// clause may not chain operators, as in `u+r-w`.
+func parseUmask(cur os.FileMode, s string) (os.FileMode, bool) {
+	if n, err := strconv.ParseUint(s, 8, 32); err == nil && n <= 0o7777 {
+		return os.FileMode(n) & 0o777, true
+	}
+	bits := ^cur & 0o777
+	for clause := range strings.SplitSeq(s, ",") {
+		m := umaskClause.FindStringSubmatch(clause)
+		if m == nil {
+			return 0, false
+		}
+		who := modeBits(cmp.Or(m[1], "a"), "ugoa", 0o700, 0o070, 0o007, 0o777)
+		perm := modeBits(m[3], "rwx", 0o444, 0o222, 0o111)
+		switch m[2] {
+		case "+":
+			bits |= perm & who
+		case "-":
+			bits &^= perm & who
+		case "=":
+			bits = bits&^who | perm&who
+		}
+	}
+	return ^bits & 0o777, true
+}
+
+// modeBits ors the bits for each byte of s by its index in letters.
+func modeBits(s, letters string, bits ...os.FileMode) (got os.FileMode) {
+	for i := range len(s) {
+		got |= bits[strings.IndexByte(letters, s[i])]
+	}
+	return got
+}
+
+var permNames = [8]string{"", "x", "w", "wx", "r", "rx", "rw", "rwx"}
+
+// umaskString renders a mask as `umask -S` does: the permissions it leaves
+// on, not the ones it masks off.
+func umaskString(mask os.FileMode) string {
+	p := ^mask & 0o777
+	return fmt.Sprintf("u=%s,g=%s,o=%s", permNames[p>>6&7], permNames[p>>3&7], permNames[p&7])
+}
+
+// runEnable implements the enable builtin. Disabling a builtin makes the shell
+// fall through to the exec handler for that name, like in bash.
+func (r *Runner) runEnable(args []string) exitStatus {
+	var disable, printAll, specialOnly bool
+	rest := args
+	for len(rest) > 0 && strings.HasPrefix(rest[0], "-") && len(rest[0]) > 1 {
+		flag := rest[0]
+		if flag == "--" {
+			rest = rest[1:]
+			break
+		}
+		for _, c := range flag[1:] {
+			switch c {
+			case 'n':
+				disable = true
+			case 'a':
+				printAll = true
+			case 'p':
+				// Only picks the output format, which is the only one we have.
+			case 's':
+				specialOnly = true
+			case 'd', 'f':
+				r.errf("enable: loadable builtins are not supported\n")
+				return exitStatus{code: 2}
+			default:
+				r.errf("enable: -%c: invalid option\n", c)
+				r.errf("enable: usage: %s\n", helpTable["enable"].synopsis)
+				return exitStatus{code: 2}
+			}
+		}
+		rest = rest[1:]
+	}
+
+	if len(rest) == 0 {
+		names := posixSpecialBuiltins
+		if !specialOnly {
+			names = slices.Sorted(maps.Keys(helpTable))
+		}
+		for _, name := range names {
+			if !bashBuiltin(name) {
+				continue // such as a keyword with its own help entry
+			}
+			off := r.disabledBuiltins[name]
+			// Like bash, -a lists all builtins, -n the disabled ones,
+			// and otherwise only the enabled ones are listed.
+			if !printAll && off != disable {
+				continue
+			}
+			if off {
+				r.outf("enable -n %s\n", name)
+			} else {
+				r.outf("enable %s\n", name)
+			}
+		}
+		return exitStatus{}
+	}
+
+	exit := exitStatus{}
+	for _, name := range rest {
+		if !bashBuiltin(name) {
+			r.errf("enable: %s: not a shell builtin\n", name)
+			exit.code = 1
+			continue
+		}
+		if !disable {
+			delete(r.disabledBuiltins, name)
+			continue
+		}
+		if slices.Contains(declBuiltins, name) {
+			r.errf("enable: %s: disabling this builtin is not supported\n", name)
+			exit.code = 1
+			continue
+		}
+		if r.disabledBuiltins == nil {
+			r.disabledBuiltins = make(map[string]bool)
+		}
+		r.disabledBuiltins[name] = true
+	}
+	return exit
 }

@@ -91,10 +91,8 @@ const (
 	colBitMask = colMax
 )
 
-// TODO(v4): consider using uint32 for Offset/Line/Col to better represent bit sizes.
-// Or go with int64, which more closely resembles portable "sizes" elsewhere.
-// The latter is probably nicest, as then we can change the number of internal
-// bits later, and we can also do overflow checks for the user in NewPos.
+// TODO(v4): use int64 for Offset/Line/Col, so that we can change the number
+// of internal bits later, and do overflow checks for the user in NewPos.
 
 // NewPos creates a position with the given offset, line, and column.
 //
@@ -164,8 +162,10 @@ func (p Pos) String() string {
 //
 // Recovered positions, as reported by [Pos.IsRecovered], are not considered valid
 // given that they don't contain position information.
+// Positions whose line or column overflowed are still valid, as they keep their offset.
 func (p Pos) IsValid() bool {
-	return p.offs <= offsetMax && p.lineCol != 0
+	// An offset of 0 is always line 1 and column 1, so only the zero Pos is missing.
+	return p.offs <= offsetMax && p != Pos{}
 }
 
 var recoveredPos = Pos{offs: offsetRecovered}
@@ -237,22 +237,24 @@ type Stmt struct {
 
 func (s *Stmt) Pos() Pos { return s.Position }
 func (s *Stmt) End() Pos {
+	var end Pos
 	if s.Semicolon.IsValid() {
-		end := posAddCol(s.Semicolon, 1) // ';' or '&'
+		end = posAddCol(s.Semicolon, 1) // ';' or '&'
 		if s.Coprocess || s.Disown {
 			end = posAddCol(end, 1) // '|&' or '&|' or '&!'
 		}
-		return end
+	} else {
+		end = s.Position
+		if s.Negated {
+			end = posAddCol(end, 1)
+		}
+		if s.Cmd != nil {
+			end = s.Cmd.End()
+		}
 	}
-	end := s.Position
-	if s.Negated {
-		end = posAddCol(end, 1)
-	}
-	if s.Cmd != nil {
-		end = s.Cmd.End()
-	}
-	if len(s.Redirs) > 0 {
-		end = posMax(end, s.Redirs[len(s.Redirs)-1].End())
+	// Heredoc bodies follow any separator.
+	for _, r := range s.Redirs {
+		end = posMax(end, r.End())
 	}
 	return end
 }
@@ -260,9 +262,9 @@ func (s *Stmt) End() Pos {
 // Command represents all nodes that are simple or compound commands, including
 // function declarations.
 //
-// These are [*CallExpr], [*IfClause], [*WhileClause], [*ForClause], [*CaseClause],
-// [*Block], [*Subshell], [*BinaryCmd], [*FuncDecl], [*ArithmCmd], [*TestClause],
-// [*DeclClause], [*LetClause], [*TimeClause], and [*CoprocClause].
+// These are [*CallExpr], [*IfClause], [*WhileClause], [*ForClause], [*RepeatClause],
+// [*CaseClause], [*Block], [*TryClause], [*Subshell], [*BinaryCmd], [*FuncDecl],
+// [*ArithmCmd], [*TestClause], [*DeclClause], [*LetClause], [*TimeClause], and [*CoprocClause].
 type Command interface {
 	Node
 	commandNode()
@@ -272,8 +274,10 @@ func (*CallExpr) commandNode()     {}
 func (*IfClause) commandNode()     {}
 func (*WhileClause) commandNode()  {}
 func (*ForClause) commandNode()    {}
+func (*RepeatClause) commandNode() {}
 func (*CaseClause) commandNode()   {}
 func (*Block) commandNode()        {}
+func (*TryClause) commandNode()    {}
 func (*Subshell) commandNode()     {}
 func (*BinaryCmd) commandNode()    {}
 func (*FuncDecl) commandNode()     {}
@@ -288,7 +292,10 @@ func (*TestDecl) commandNode()     {}
 // Assign represents an assignment to a variable.
 //
 // Here and elsewhere, Index can mean either an index expression into an indexed
-// array, or a string key into an associative array.
+// array, or a string key into an associative array. With [LangZsh] it is always
+// a [*Word], optionally inside a [*FlagsArithm], as zsh treats a subscript like
+// a double-quoted string and only evaluates it as arithmetic at run time
+// when the array turns out to be indexed.
 //
 // If Index is non-nil, the value will be a word and not an array as nested
 // arrays are not allowed.
@@ -333,11 +340,12 @@ func (a *Assign) End() Pos {
 
 // Redirect represents an input/output redirection.
 type Redirect struct {
-	OpPos Pos
-	Op    RedirOperator
-	N     *Lit  // fd>, or {varname}> with [LangBash] or [LangZsh]
-	Word  *Word // >word
-	Hdoc  *Word // here-document body
+	OpPos    Pos
+	ClosePos Pos // closing word of a here-document; unset if it ended at EOF or a backquote
+	Op       RedirOperator
+	N        *Lit  // fd>, or {varname}> with [LangBash] or [LangZsh]
+	Word     *Word // >word
+	Hdoc     *Word // here-document body
 }
 
 func (r *Redirect) Pos() Pos {
@@ -346,6 +354,8 @@ func (r *Redirect) Pos() Pos {
 	}
 	return r.OpPos
 }
+
+// TODO(v4): End should include a here-document's closing word, if any.
 
 func (r *Redirect) End() Pos {
 	if r.Hdoc != nil {
@@ -402,6 +412,20 @@ type Block struct {
 func (b *Block) Pos() Pos { return b.Lbrace }
 func (b *Block) End() Pos { return posAddCol(b.Rbrace, 1) }
 
+// TryClause represents a zsh try block followed by an always block, like
+// `{ try-list } always { always-list }`. The always block also runs when the
+// try block is left early via `break`, `continue`, or `return`.
+//
+// This node will only appear with [LangZsh].
+type TryClause struct {
+	Try       *Block
+	AlwaysPos Pos // position of "always"
+	Always    *Block
+}
+
+func (t *TryClause) Pos() Pos { return t.Try.Pos() }
+func (t *TryClause) End() Pos { return t.Always.End() }
+
 // IfClause represents an if statement.
 type IfClause struct {
 	Position Pos // position of the starting "if", "elif", or "else" token
@@ -425,6 +449,8 @@ func (c *IfClause) End() Pos { return posAddCol(c.FiPos, 2) }
 type WhileClause struct {
 	WhilePos, DoPos, DonePos Pos
 	Until                    bool
+	Braces                   bool // zsh's form with { } instead of do/done
+	Short                    bool // zsh's form with a single statement and no do/done
 
 	Cond     []*Stmt
 	CondLast []Comment
@@ -433,14 +459,41 @@ type WhileClause struct {
 }
 
 func (w *WhileClause) Pos() Pos { return w.WhilePos }
-func (w *WhileClause) End() Pos { return posAddCol(w.DonePos, 4) }
+func (w *WhileClause) End() Pos {
+	if end, ok := loopEnd(w.Braces, false, w.Short, w.DonePos, w.Do); ok {
+		return end
+	}
+	if len(w.Cond) > 0 {
+		return w.Cond[len(w.Cond)-1].End()
+	}
+	return posAddCol(w.WhilePos, len("while")) // as long as "until"
+}
+
+// loopEnd returns the end of a loop body closed at donePos by `done`, `}`, or `end`,
+// or at its last statement in the short form, reporting false if it has none.
+func loopEnd(braces, foreach, short bool, donePos Pos, do []*Stmt) (Pos, bool) {
+	switch {
+	case short:
+		if len(do) > 0 {
+			return do[len(do)-1].End(), true
+		}
+		return Pos{}, false
+	case braces:
+		return posAddCol(donePos, len("}")), true
+	case foreach:
+		return posAddCol(donePos, len("end")), true
+	}
+	return posAddCol(donePos, len("done")), true
+}
 
 // ForClause represents a for or a select clause. The latter is only present in
-// Bash.
+// Bash, mksh, and zsh.
 type ForClause struct {
 	ForPos, DoPos, DonePos Pos
 	Select                 bool
-	Braces                 bool // deprecated form with { } instead of do/done
+	Foreach                bool // zsh's form `foreach name (words) list end`
+	Braces                 bool // form with { } instead of do/done
+	Short                  bool // zsh's form with a single statement and no do/done
 	Loop                   Loop
 
 	Do     []*Stmt
@@ -449,10 +502,34 @@ type ForClause struct {
 
 func (f *ForClause) Pos() Pos { return f.ForPos }
 func (f *ForClause) End() Pos {
-	if f.Braces {
-		return posAddCol(f.DonePos, len("}"))
+	if end, ok := loopEnd(f.Braces, f.Foreach, f.Short, f.DonePos, f.Do); ok {
+		return end
 	}
-	return posAddCol(f.DonePos, len("done"))
+	return f.Loop.End()
+}
+
+// RepeatClause represents a zsh repeat loop, like `repeat word do list done`,
+// which runs the list as many times as the word evaluates to arithmetically.
+// Unlike [ForClause], it has no [Loop].
+//
+// This node will only appear with [LangZsh].
+type RepeatClause struct {
+	RepeatPos, DoPos, DonePos Pos
+	Braces                    bool // form with { } instead of do/done
+	Short                     bool // form with a single statement and no do/done
+
+	Count *Word
+
+	Do     []*Stmt
+	DoLast []Comment
+}
+
+func (r *RepeatClause) Pos() Pos { return r.RepeatPos }
+func (r *RepeatClause) End() Pos {
+	if end, ok := loopEnd(r.Braces, false, r.Short, r.DonePos, r.Do); ok {
+		return end
+	}
+	return r.Count.End()
 }
 
 // Loop holds either [*WordIter] or [*CStyleLoop].
@@ -465,20 +542,40 @@ func (*WordIter) loopNode()   {}
 func (*CStyleLoop) loopNode() {}
 
 // WordIter represents the iteration of a variable over a series of words in a
-// for clause. If InPos is an invalid position, the "in" token was missing, so
-// the iteration is over the shell's positional parameters.
+// for clause. Without "in" or parentheses, the iteration is over the shell's
+// positional parameters.
 type WordIter struct {
+	// TODO(v4): join these, even if it's mildly annoying to non-Zsh users.
+
+	// Only one of these is set at a time.
 	Name  *Lit
-	InPos Pos // position of "in"
+	Names []*Lit // When iterating with many names with [LangZsh].
+
+	InPos          Pos // position of "in"
+	Lparen, Rparen Pos // in zsh's form `for name (words)`, without "in"
+
 	Items []*Word
 }
 
-func (w *WordIter) Pos() Pos { return w.Name.Pos() }
-func (w *WordIter) End() Pos {
-	if len(w.Items) > 0 {
-		return wordLastEnd(w.Items)
+func (w *WordIter) Pos() Pos {
+	if len(w.Names) > 0 {
+		return w.Names[0].Pos()
 	}
-	return posMax(w.Name.End(), posAddCol(w.InPos, 2))
+	return w.Name.Pos()
+}
+
+func (w *WordIter) End() Pos {
+	if w.Lparen.IsValid() {
+		return posAddCol(w.Rparen, 1)
+	}
+	if len(w.Items) > 0 {
+		return w.Items[len(w.Items)-1].End()
+	}
+	last := w.Name
+	if len(w.Names) > 0 {
+		last = w.Names[len(w.Names)-1]
+	}
+	return posMax(last.End(), posAddCol(w.InPos, 2))
 }
 
 // CStyleLoop represents the behavior of a for clause similar to the C
@@ -504,6 +601,9 @@ type BinaryCmd struct {
 func (b *BinaryCmd) Pos() Pos { return b.X.Pos() }
 func (b *BinaryCmd) End() Pos { return b.Y.End() }
 
+// TODO(v4): consider a separate node for anonymous funcs, which run
+// immediately with Args rather than declaring anything.
+
 // FuncDecl represents the declaration of a function.
 type FuncDecl struct {
 	Position Pos
@@ -517,10 +617,19 @@ type FuncDecl struct {
 	Names []*Lit // When declaring many func names with [LangZsh].
 
 	Body *Stmt
+
+	// Args are the arguments to an anonymous func with [LangZsh],
+	// which runs immediately.
+	Args []*Word
 }
 
 func (f *FuncDecl) Pos() Pos { return f.Position }
-func (f *FuncDecl) End() Pos { return f.Body.End() }
+func (f *FuncDecl) End() Pos {
+	if len(f.Args) > 0 {
+		return f.Args[len(f.Args)-1].End()
+	}
+	return f.Body.End()
+}
 
 // Word represents a shell word, containing one or more word parts contiguous to
 // each other. The word is delimited by word boundaries, such as spaces,
@@ -635,8 +744,6 @@ const (
 type ParamExp struct {
 	Dollar, Rbrace Pos
 
-	// TODO(v4): replace Short for !Rbrace.IsValid()
-
 	Short bool // $a instead of ${a}
 
 	Flags *Lit // ${(flags)a} with [LangZsh]
@@ -659,16 +766,19 @@ type ParamExp struct {
 
 	// Only one of these is set at a time,
 	// or neither with [LangZsh] when the name is omitted.
-	// TODO(v4): consider joining Param and NestedParam into a single field,
-	// even if that would be mildly annoying to non-Zsh users.
 	Param *Lit
 	// A nested parameter expression in the form of [*ParamExp] or [*CmdSubst],
 	// or either of those in a [*DblQuoted]. Only possible with [LangZsh].
 	NestedParam WordPart
 
-	// TODO(v4): rename Index to Subscript, which better matches bash and zsh terminology
+	// TODO(v4): replace Index and Subscripts with a Subscript node holding the
+	// bracket positions, optional zsh flags, and a word; see doc/plan-v4.md.
 
-	Index ArithmExpr // ${a[i]}, ${a["k"]}, or a ${a[i,j]} slice with [LangZsh]
+	Index ArithmExpr // ${a[i]}, ${a["k"]}; see [Assign.Index] for [LangZsh]
+
+	// Subscripts holds any further subscripts after [ParamExp.Index],
+	// applied in order, as in ${a[1][2]}. Only possible with [LangZsh].
+	Subscripts []ArithmExpr
 
 	// Only one of these is set at a time.
 	// TODO(v4): consider joining these in a single "expansion" field/type,
@@ -687,7 +797,7 @@ func (p *ParamExp) simple() bool {
 	return p.Param != nil && p.Flags == nil &&
 		!p.Excl && !p.Length && !p.Width && !p.IsSet &&
 		p.Split == OptUnset && p.GlobSubst == OptUnset && p.RcExpand == OptUnset &&
-		p.NestedParam == nil && p.Index == nil &&
+		p.NestedParam == nil && p.Index == nil && len(p.Subscripts) == 0 &&
 		len(p.Modifiers) == 0 && p.Slice == nil &&
 		p.Repl == nil && p.Names == 0 && p.Exp == nil
 }
@@ -719,7 +829,7 @@ func (p *ParamExp) nakedIndex() bool {
 // Slice represents a character slicing expression inside a [ParamExp].
 //
 // This node will only appear with [LangBash] and [LangMirBSDKorn].
-// [LangZsh] uses a [BinaryArithm] with [Comma] in [ParamExp.Index] instead.
+// [LangZsh] uses a subscript word like ${a[i,j]} in [ParamExp.Index] instead.
 type Slice struct {
 	Offset, Length ArithmExpr
 }
@@ -769,7 +879,8 @@ func (a *ArithmCmd) End() Pos { return posAddCol(a.Right, 2) }
 
 // ArithmExpr represents all nodes that form arithmetic expressions.
 //
-// These are [*BinaryArithm], [*UnaryArithm], [*ParenArithm], [*FlagsArithm], and [*Word].
+// These are [*BinaryArithm], [*UnaryArithm], [*ParenArithm], [*FlagsArithm],
+// [*CallArithm], and [*Word].
 type ArithmExpr interface {
 	Node
 	arithmExprNode()
@@ -779,6 +890,7 @@ func (*BinaryArithm) arithmExprNode() {}
 func (*UnaryArithm) arithmExprNode()  {}
 func (*ParenArithm) arithmExprNode()  {}
 func (*FlagsArithm) arithmExprNode()  {}
+func (*CallArithm) arithmExprNode()   {}
 func (*Word) arithmExprNode()         {}
 
 // BinaryArithm represents a binary arithmetic expression.
@@ -834,10 +946,13 @@ type ParenArithm struct {
 func (p *ParenArithm) Pos() Pos { return p.Lparen }
 func (p *ParenArithm) End() Pos { return posAddCol(p.Rparen, 1) }
 
-// FlagsArithm represents zsh subscript flags attached to an arithmetic expression,
-// such as ${array[(flags)expr]}.
+// FlagsArithm represents zsh subscript flags attached to a subscript,
+// such as ${array[(flags)expr]}. X is a [*Word] holding the rest of the
+// subscript, or nil when the flags are alone.
 //
 // This node will only appear with [LangZsh].
+//
+// TODO(v4): remove in favor of a Subscript node with a Flags field; see doc/plan-v4.md.
 type FlagsArithm struct {
 	Flags *Lit
 	X     ArithmExpr
@@ -850,6 +965,21 @@ func (z *FlagsArithm) End() Pos {
 	}
 	return posAddCol(z.Flags.End(), 1) // closing paren
 }
+
+// CallArithm represents a math function call in an arithmetic expression,
+// such as abs(-5) or atan(y, x). Each argument is an expression without
+// a top-level comma.
+//
+// This node will only appear with [LangZsh].
+type CallArithm struct {
+	Name           *Lit
+	Lparen, Rparen Pos
+
+	Args []ArithmExpr
+}
+
+func (c *CallArithm) Pos() Pos { return c.Name.Pos() }
+func (c *CallArithm) End() Pos { return posAddCol(c.Rparen, 1) }
 
 // CaseClause represents a case (switch) clause.
 type CaseClause struct {
@@ -873,6 +1003,7 @@ func (c *CaseClause) End() Pos {
 type CaseItem struct {
 	Op       CaseOperator
 	OpPos    Pos // unset if it was finished by "esac"
+	Lparen   Pos // unset if the patterns have no optional opening "("
 	Comments []Comment
 	Patterns []*Word
 
@@ -880,7 +1011,12 @@ type CaseItem struct {
 	Last  []Comment
 }
 
-func (c *CaseItem) Pos() Pos { return c.Patterns[0].Pos() }
+func (c *CaseItem) Pos() Pos {
+	if c.Lparen.IsValid() {
+		return c.Lparen
+	}
+	return c.Patterns[0].Pos()
+}
 func (c *CaseItem) End() Pos {
 	if c.OpPos.IsValid() {
 		return posAddCol(c.OpPos, len(c.Op.String()))
@@ -944,20 +1080,32 @@ type ParenTest struct {
 func (p *ParenTest) Pos() Pos { return p.Lparen }
 func (p *ParenTest) End() Pos { return posAddCol(p.Rparen, 1) }
 
+// TODO(v4): keep prefix assignments in one place shared with [CallExpr]
+// and [LetClause], as "a=b let x" is still a CallExpr.
+
 // DeclClause represents a Bash declare clause.
 //
 // Args can contain a mix of regular and naked assignments. The naked
 // assignments can represent either options or variable names.
 //
-// This node will only appear with [LangBash].
+// This node will only appear with [LangBash], [LangMirBSDKorn], and [LangZsh].
 type DeclClause struct {
 	// Variant is one of "declare", "local", "export", "readonly",
 	// "typeset", or "nameref".
 	Variant *Lit
 	Args    []*Assign
+
+	// Assigns are prefix assignments like in [CallExpr.Assigns],
+	// such as the "a=x" in "a=x declare b=y".
+	Assigns []*Assign
 }
 
-func (d *DeclClause) Pos() Pos { return d.Variant.Pos() }
+func (d *DeclClause) Pos() Pos {
+	if len(d.Assigns) > 0 {
+		return d.Assigns[0].Pos()
+	}
+	return d.Variant.Pos()
+}
 func (d *DeclClause) End() Pos {
 	if len(d.Args) > 0 {
 		return d.Args[len(d.Args)-1].End()
@@ -1080,17 +1228,14 @@ func (l *LetClause) End() Pos { return l.Exprs[len(l.Exprs)-1].End() }
 //
 // This node will only appear as a result of [SplitBraces].
 type BraceExp struct {
+	Lbrace, Rbrace Pos
+
 	Sequence bool // {x..y[..incr]} instead of {x,y[,...]}
 	Elems    []*Word
 }
 
-func (b *BraceExp) Pos() Pos {
-	return posAddCol(b.Elems[0].Pos(), -1)
-}
-
-func (b *BraceExp) End() Pos {
-	return posAddCol(wordLastEnd(b.Elems), 1)
-}
+func (b *BraceExp) Pos() Pos { return b.Lbrace }
+func (b *BraceExp) End() Pos { return posAddCol(b.Rbrace, 1) }
 
 // TestDecl represents the declaration of a Bats test function.
 type TestDecl struct {
@@ -1101,10 +1246,3 @@ type TestDecl struct {
 
 func (f *TestDecl) Pos() Pos { return f.Position }
 func (f *TestDecl) End() Pos { return f.Body.End() }
-
-func wordLastEnd(ws []*Word) Pos {
-	if len(ws) == 0 {
-		return Pos{}
-	}
-	return ws[len(ws)-1].End()
-}

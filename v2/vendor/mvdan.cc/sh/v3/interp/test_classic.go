@@ -11,10 +11,17 @@ import (
 
 const illegalTok = 0
 
+// maxTestNesting is how deeply test expressions may be nested,
+// such as via many "!" or "-a" arguments,
+// so that a long list of arguments cannot overflow the Go stack.
+const maxTestNesting = 10_000
+
 type testParser struct {
 	eof bool
 	val string
 	rem []string
+
+	depth int
 
 	err func(err error)
 }
@@ -37,14 +44,27 @@ func (p *testParser) followWord(fval string) *syntax.Word {
 	if p.eof {
 		p.errf("%s must be followed by a word", fval)
 	}
-	w := &syntax.Word{Parts: []syntax.WordPart{
-		&syntax.Lit{Value: p.val},
-	}}
+	w := expandedWord(p.val)
 	p.next()
 	return w
 }
 
+// expandedWord returns a word for an argument which was already expanded,
+// so that expanding it again keeps it as-is, including any backslashes.
+func expandedWord(s string) *syntax.Word {
+	return &syntax.Word{Parts: []syntax.WordPart{&syntax.SglQuoted{Value: s}}}
+}
+
 func (p *testParser) classicTest(fval string, pastAndOr bool) syntax.TestExpr {
+	p.depth++
+	defer func() { p.depth-- }()
+	if p.depth > maxTestNesting {
+		p.errf("nesting is deeper than %d levels", maxTestNesting)
+		// Stop parsing, ignoring any further errors caused by doing so.
+		p.eof, p.val, p.rem = true, "", nil
+		p.err = func(error) {}
+		return nil
+	}
 	var left syntax.TestExpr
 	if pastAndOr {
 		left = p.testExprBase(fval)
@@ -103,9 +123,7 @@ func (p *testParser) testExprBase(fval string) syntax.TestExpr {
 		if p.eof {
 			// make [ -e ] fall back to [ -n -e ], i.e. use
 			// the operator as an argument
-			return &syntax.Word{Parts: []syntax.WordPart{
-				&syntax.Lit{Value: op.String()},
-			}}
+			return expandedWord(op.String())
 		}
 		u.X = p.followWord(op.String())
 		return u

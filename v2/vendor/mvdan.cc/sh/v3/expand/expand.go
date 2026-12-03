@@ -4,13 +4,11 @@
 package expand
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"iter"
-	"maps"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -19,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"unicode/utf8"
 
@@ -29,6 +28,9 @@ import (
 
 // A Config specifies details about how shell expansion should be performed. The
 // zero value is a valid configuration.
+//
+// Expanding never modifies a Config, so it can be reused and shared by
+// concurrent calls, as long as fields like Env are safe for concurrent use.
 type Config struct {
 	// Env is used to get and set environment variables when performing
 	// shell expansions. Some special parameters are also expanded via this
@@ -44,14 +46,21 @@ type Config struct {
 	// variables.
 	Env Environ
 
+	// TODO(v4): pass the nesting depth to CmdSubst explicitly,
+	// rather than via the writer implementing [internal.NestingWriter].
+	// TODO(v4): CmdSubst, ProcSubst, and ReadDir2 should take a context.
+
 	// CmdSubst expands a command substitution node, writing its standard
-	// output to the provided [io.Writer].
+	// output to the provided [io.Writer]. Writes fail once the output
+	// is too large, failing the expansion too.
 	//
 	// If nil, encountering a command substitution will result in an
 	// UnexpectedCommandError.
 	CmdSubst func(io.Writer, *syntax.CmdSubst) error
 
 	// ProcSubst expands a process substitution node.
+	//
+	// If nil, encountering a process substitution will result in an error.
 	ProcSubst func(*syntax.ProcSubst) (string, error)
 
 	// TODO(v4): replace ReadDir with ReadDir2.
@@ -64,6 +73,13 @@ type Config struct {
 	// ReadDir2 is used for file path globbing.
 	// If nil, and [ReadDir] is nil as well, globbing is disabled.
 	// Use [os.ReadDir] to use the filesystem directly.
+	//
+	// TODO(v4): globbing uses OS-specific paths, which is inconsistent and
+	// buggy on Windows: backslashes are treated as separators even when they
+	// escape pattern metacharacters, such as in '[a]'/*.go, a rooted pattern
+	// like /foo/* is treated as relative, and results use backslashes.
+	// Switch to slash-separated paths which keep their root or volume prefix;
+	// see the TODO on interp.Runner.Dir.
 	ReadDir2 func(string) ([]fs.DirEntry, error)
 
 	// GlobStar corresponds to the shell option which allows globbing with "**".
@@ -88,15 +104,6 @@ type Config struct {
 	// ExtGlob corresponds to the shell option which allows using extended
 	// pattern matching features when performing pathname expansion (globbing).
 	ExtGlob bool
-
-	bufferAlloc strings.Builder
-	fieldAlloc  [4]fieldPart
-	fieldsAlloc [4][]fieldPart
-
-	ifs string
-	// A pointer to a parameter expansion node, if we're inside one.
-	// Necessary for ${LINENO}.
-	curParam *syntax.ParamExp
 }
 
 // UnexpectedCommandError is returned if a command substitution is encountered
@@ -109,89 +116,236 @@ func (u UnexpectedCommandError) Error() string {
 	return fmt.Sprintf("unexpected command substitution at %s", u.Node.Pos())
 }
 
-var zeroConfig = &Config{}
-
-// TODO: note that prepareConfig is modifying the user's config in place,
-// which doesn't feel right - we should make a copy.
-
-func prepareConfig(cfg *Config) *Config {
-	cfg = cmp.Or(cfg, zeroConfig)
-	cfg.Env = cmp.Or(cfg.Env, FuncEnviron(func(string) string { return "" }))
-
-	cfg.ifs = " \t\n"
-	if vr := cfg.Env.Get("IFS"); vr.IsSet() {
-		cfg.ifs = vr.String()
-	}
-
-	if cfg.ReadDir != nil && cfg.ReadDir2 == nil {
-		cfg.ReadDir2 = func(path string) ([]fs.DirEntry, error) {
-			infos, err := cfg.ReadDir(path)
-			if err != nil {
-				return nil, err
-			}
-			entries := make([]fs.DirEntry, len(infos))
-			for i, info := range infos {
-				entries[i] = fs.FileInfoToDirEntry(info)
-			}
-			return entries, nil
-		}
-	}
-	return cfg
+// UnexpectedProcessError is returned if a process substitution is encountered
+// when [Config.ProcSubst] is nil.
+type UnexpectedProcessError struct {
+	Node *syntax.ProcSubst
 }
 
-func (cfg *Config) ifsRune(r rune) bool {
-	return strings.ContainsRune(cfg.ifs, r)
+func (u UnexpectedProcessError) Error() string {
+	return fmt.Sprintf("unexpected process substitution at %s", u.Node.Pos())
+}
+
+// expander holds the state for a single expansion call with a copy of
+// a [Config], so that the caller's can be reused and shared by concurrent calls.
+type expander struct {
+	Config
+
+	ifs string
+
+	bufferAlloc strings.Builder
+	fieldAlloc  [4]fieldPart
+	fieldsAlloc [4][]fieldPart
+
+	// arithmRecursion counts the variables whose values are being
+	// evaluated as nested arithmetic expressions; see [expander.arithmValue].
+	arithmRecursion int
+	// arithmParser parses those values and the subscripts of indirect
+	// expansions via [expander.parseArithm]. It is only allocated when
+	// needed, and kept across [expander.release].
+	arithmParser *syntax.Parser
+
+	// depth counts the levels of recursion in the expansion,
+	// reported to [Config.CmdSubst] via [internal.NestingWriter].
+	depth int
+
+	// fields counts the fields produced so far, including glob matches,
+	// which may not exceed [internal.MaxExpandFields].
+	fields int
+
+	// substFailed records a failed write by [nestingWriter],
+	// in case [Config.CmdSubst] ignores the error.
+	substFailed bool
+}
+
+var (
+	errTooLarge      = internal.Fatalf("expansion would exceed %d bytes", internal.MaxExpandSize)
+	errTooManyFields = internal.Fatalf("expansion would exceed %d fields", internal.MaxExpandFields)
+)
+
+// joinLimited is like [strings.Join], failing if the result would exceed
+// [internal.MaxExpandSize].
+func joinLimited(strs []string, sep string) (string, error) {
+	size := -len(sep)
+	for _, s := range strs {
+		if size += len(sep) + len(s); size > internal.MaxExpandSize {
+			return "", errTooLarge
+		}
+	}
+	return strings.Join(strs, sep), nil
+}
+
+// nestingWriter is the [internal.NestingWriter] given to [Config.CmdSubst],
+// which writes to the expander's buffer, failing once the output would
+// exceed [internal.MaxExpandSize].
+type nestingWriter struct{ e *expander }
+
+func (w nestingWriter) Write(p []byte) (int, error) {
+	if !w.fits(len(p)) {
+		return 0, errTooLarge
+	}
+	return w.e.bufferAlloc.Write(p)
+}
+
+func (w nestingWriter) WriteString(s string) (int, error) {
+	if !w.fits(len(s)) {
+		return 0, errTooLarge
+	}
+	return w.e.bufferAlloc.WriteString(s)
+}
+
+func (w nestingWriter) fits(n int) bool {
+	if w.e.bufferAlloc.Len()+n > internal.MaxExpandSize {
+		w.e.substFailed = true
+		return false
+	}
+	return true
+}
+
+func (w nestingWriter) Nesting() int { return w.e.depth }
+
+// expanderPool avoids allocating an expander for each expansion call,
+// as the interpreter makes many of them.
+//
+// TODO(v4): expose a reusable Expander instead; see doc/plan-v4.md.
+var expanderPool = sync.Pool{New: func() any { return new(expander) }}
+
+// newExpander returns an expander for cfg,
+// which must be released once its results are no longer used.
+func newExpander(cfg *Config) *expander {
+	e := expanderPool.Get().(*expander)
+	if cfg != nil {
+		e.Config = *cfg
+	}
+	if e.Env == nil {
+		e.Env = FuncEnviron(func(string) string { return "" })
+	}
+	e.updateIFS()
+	return e
+}
+
+func (e *expander) release() {
+	*e = expander{arithmParser: e.arithmParser}
+	expanderPool.Put(e)
+}
+
+// parseArithm parses an arithmetic expression held in a string.
+func (e *expander) parseArithm(src string) (syntax.ArithmExpr, error) {
+	if e.arithmParser == nil {
+		e.arithmParser = syntax.NewParser()
+	}
+	return e.arithmParser.Arithmetic(strings.NewReader(src))
+}
+
+// readDir2 uses [Config.ReadDir2], falling back to [Config.ReadDir].
+func (e *expander) readDir2(path string) ([]fs.DirEntry, error) {
+	if e.ReadDir2 != nil {
+		return e.ReadDir2(path)
+	}
+	infos, err := e.ReadDir(path)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]fs.DirEntry, len(infos))
+	for i, info := range infos {
+		entries[i] = fs.FileInfoToDirEntry(info)
+	}
+	return entries, nil
+}
+
+func (e *expander) updateIFS() {
+	e.ifs = " \t\n"
+	if vr := e.Env.Get("IFS"); vr.IsSet() {
+		e.ifs = vr.String()
+	}
+}
+
+func (e *expander) ifsRune(r rune) bool {
+	return strings.ContainsRune(e.ifs, r)
 }
 
 // ifsWhitespace reports whether r is a space, tab, or newline present in IFS.
-func (cfg *Config) ifsWhitespace(r rune) bool {
-	return (r == ' ' || r == '\t' || r == '\n') && cfg.ifsRune(r)
+func (e *expander) ifsWhitespace(r rune) bool {
+	return (r == ' ' || r == '\t' || r == '\n') && e.ifsRune(r)
 }
 
-func (cfg *Config) ifsJoin(strs []string) string {
+func (e *expander) ifsJoin(strs []string) (string, error) {
 	sep := ""
-	if cfg.ifs != "" {
+	if e.ifs != "" {
 		// The separator is the first character of IFS, not the first byte.
-		_, size := utf8.DecodeRuneInString(cfg.ifs)
-		sep = cfg.ifs[:size]
+		_, size := utf8.DecodeRuneInString(e.ifs)
+		sep = e.ifs[:size]
 	}
-	return strings.Join(strs, sep)
+	return joinLimited(strs, sep)
 }
 
-func (cfg *Config) strBuilder() *strings.Builder {
-	b := &cfg.bufferAlloc
+func (e *expander) strBuilder() *strings.Builder {
+	b := &e.bufferAlloc
 	b.Reset()
 	return b
 }
 
-func (cfg *Config) envGet(name string) string {
-	return cfg.Env.Get(name).String()
+func (e *expander) envGet(name string) string {
+	_, vr := e.Env.Get(name).Resolve(e.Env)
+	return vr.String()
 }
 
-func (cfg *Config) envSet(name, value string) error {
-	wenv, ok := cfg.Env.(WriteEnviron)
+func (e *expander) envSet(name, value string) error {
+	wenv, ok := e.Env.(WriteEnviron)
 	if !ok {
 		return fmt.Errorf("environment is read-only")
 	}
-	return wenv.Set(name, Variable{Set: true, Kind: String, Str: value})
+	prev := wenv.Get(name)
+	if err := wenv.Set(name, Variable{Set: true, Exported: prev.Exported, Kind: String, Str: value}); err != nil {
+		return err
+	}
+	if name == "IFS" {
+		// Assignments like ${IFS=:} affect the rest of the expansion.
+		e.updateIFS()
+	}
+	return nil
 }
 
 // Literal expands a single shell word. It is similar to [Fields], but the result
-// is a single string. This is the behavior when a word is used as the value in
-// a shell variable assignment, for example.
+// is a single string. This is the behavior when a word is used as the operand
+// of a test expression, for example.
 //
 // The config specifies shell expansion options; nil behaves the same as an
 // empty config.
 func Literal(cfg *Config, word *syntax.Word) (string, error) {
+	e := newExpander(cfg)
+	defer e.release()
+	return e.literal(word)
+}
+
+// AssignValue expands a single shell word as the value in a shell variable
+// assignment. It is similar to [Literal], but tilde expansion also happens
+// after each unquoted colon, as in PATH=$PATH:~/bin.
+//
+// The config specifies shell expansion options; nil behaves the same as an
+// empty config.
+func AssignValue(cfg *Config, word *syntax.Word) (string, error) {
 	if word == nil {
 		return "", nil
 	}
-	cfg = prepareConfig(cfg)
-	field, err := cfg.wordField(word.Parts, quoteNone)
+	e := newExpander(cfg)
+	defer e.release()
+	field, err := e.wordField(word.Parts, quoteNone, true)
 	if err != nil {
 		return "", err
 	}
-	return cfg.fieldJoin(field), nil
+	return e.fieldJoin(field)
+}
+
+func (e *expander) literal(word *syntax.Word) (string, error) {
+	if word == nil {
+		return "", nil
+	}
+	field, err := e.wordField(word.Parts, quoteNone, false)
+	if err != nil {
+		return "", err
+	}
+	return e.fieldJoin(field)
 }
 
 // Document expands a single shell word as if it were a here-document body.
@@ -204,30 +358,51 @@ func Document(cfg *Config, word *syntax.Word) (string, error) {
 	if word == nil {
 		return "", nil
 	}
-	cfg = prepareConfig(cfg)
-	field, err := cfg.wordField(word.Parts, quoteHeredoc)
+	e := newExpander(cfg)
+	defer e.release()
+	field, err := e.wordField(word.Parts, quoteHeredoc, false)
 	if err != nil {
 		return "", err
 	}
-	return cfg.fieldJoin(field), nil
+	return e.fieldJoin(field)
 }
 
 // Pattern expands a single shell word as a pattern, using [pattern.QuoteMeta]
-// on any non-quoted parts of the input word. The result can be used on
+// on any quoted parts of the input word. The result can be used on
 // [pattern.Regexp] directly.
 //
 // The config specifies shell expansion options; nil behaves the same as an
 // empty config.
 func Pattern(cfg *Config, word *syntax.Word) (string, error) {
+	e := newExpander(cfg)
+	defer e.release()
+	return e.pattern(word)
+}
+
+func (e *expander) pattern(word *syntax.Word) (string, error) {
 	if word == nil {
 		return "", nil
 	}
-	cfg = prepareConfig(cfg)
-	field, err := cfg.wordField(word.Parts, quoteNone)
+	field, err := e.wordField(word.Parts, quoteNone, false)
 	if err != nil {
 		return "", err
 	}
-	sb := cfg.strBuilder()
+	return e.patternField(field)
+}
+
+// patternField is like [expander.joinPattern], but limits the pattern size.
+func (e *expander) patternField(field []fieldPart) (string, error) {
+	pat := e.joinPattern(field)
+	if len(pat) > internal.MaxPatternSize {
+		return "", internal.ErrPatternTooLarge
+	}
+	return pat, nil
+}
+
+// joinPattern joins an expanded field into a pattern, quoting the
+// metacharacters in its quoted parts.
+func (e *expander) joinPattern(field []fieldPart) string {
+	sb := e.strBuilder()
 	for _, part := range field {
 		if part.quote > quoteNone {
 			sb.WriteString(pattern.QuoteMeta(part.val, 0))
@@ -235,7 +410,7 @@ func Pattern(cfg *Config, word *syntax.Word) (string, error) {
 			sb.WriteString(part.val)
 		}
 	}
-	return sb.String(), nil
+	return sb.String()
 }
 
 // Format expands a format string with a number of arguments, following the
@@ -243,16 +418,27 @@ func Pattern(cfg *Config, word *syntax.Word) (string, error) {
 //
 // The resulting string is returned, along with the number of arguments used.
 // Note that the resulting string may contain null bytes, for example
-// if the format string used `\x00`. The caller should terminate the string
-// at the first null byte if needed, such as when expanding for `$'foo\x00bar'`.
+// if the format string used `\x00`.
+//
+// A `\c` escape in a `%b` argument, or anywhere if args is nil,
+// stops all further output and uses all arguments,
+// so that a caller repeating the format until all arguments are used stops too.
+//
+// To decode an ANSI-C quoted string like `$'foo'`, which supports escapes
+// such as `\cX` that printf does not, use [Literal].
 //
 // The config specifies shell expansion options; nil behaves the same as an
 // empty config.
 func Format(cfg *Config, format string, args []string) (string, int, error) {
-	cfg = prepareConfig(cfg)
-	sb := cfg.strBuilder()
+	e := newExpander(cfg)
+	defer e.release()
+	return e.format(format, args)
+}
 
-	consumed, err := formatInto(sb, format, args)
+func (e *expander) format(format string, args []string) (string, int, error) {
+	sb := e.strBuilder()
+
+	consumed, _, err := formatInto(sb, format, args, false)
 	if err != nil {
 		return "", 0, err
 	}
@@ -260,7 +446,19 @@ func Format(cfg *Config, format string, args []string) (string, int, error) {
 	return sb.String(), consumed, err
 }
 
-func formatInto(sb *strings.Builder, format string, args []string) (int, error) {
+// ansiCQuoted decodes the contents of an ANSI-C quoted string like $'...',
+// which ends at the first null byte.
+func (e *expander) ansiCQuoted(s string) string {
+	sb := e.strBuilder()
+	formatInto(sb, s, nil, true) // cannot error or stop
+	s, _, _ = strings.Cut(sb.String(), "\x00")
+	return s
+}
+
+// formatInto implements [Format], also reporting whether a `\c` escape
+// stopped all output. With ansiC, it decodes an ANSI-C quoted string instead,
+// where `\cX` is a control character.
+func formatInto(sb *strings.Builder, format string, args []string, ansiC bool) (consumed int, stop bool, _ error) {
 	var fmts []byte
 	initialArgs := len(args)
 
@@ -315,6 +513,25 @@ func formatInto(sb *strings.Builder, format string, args []string) (int, error) 
 				// if digits don't fit in 8 bits, 0xff via strconv
 				n, _ := strconv.ParseUint(digits, 8, 8)
 				sb.WriteByte(byte(n))
+			case 'c':
+				if !ansiC && args == nil {
+					return 0, true, nil // stop output, as in echo -e
+				}
+				if !ansiC || i+1 >= len(format) {
+					sb.WriteString(`\c`)
+					break
+				}
+				// control character; a backslash may be escaped as \c\\
+				i++
+				c = format[i]
+				if c == '\\' && i+1 < len(format) && format[i+1] == '\\' {
+					i++
+				}
+				if c == '?' {
+					sb.WriteByte(0x7f)
+				} else {
+					sb.WriteByte(c & 0x1f)
+				}
 			case 'x', 'u', 'U':
 				i++
 				max := 2
@@ -359,7 +576,7 @@ func formatInto(sb *strings.Builder, format string, args []string) (int, error) 
 				fmts = nil
 			case '+', '-', ' ':
 				if len(fmts) > 1 {
-					return 0, fmt.Errorf("invalid format char: %c", c)
+					return 0, false, fmt.Errorf("invalid format char: %c", c)
 				}
 				fmts = append(fmts, c)
 			case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
@@ -374,9 +591,12 @@ func formatInto(sb *strings.Builder, format string, args []string) (int, error) 
 					// Passing in nil for args ensures that % format
 					// strings aren't processed; only escape sequences
 					// will be handled.
-					_, err := formatInto(sb, arg, nil)
+					_, stop, err := formatInto(sb, arg, nil, false)
 					if err != nil {
-						return 0, err
+						return 0, false, err
+					}
+					if stop {
+						return initialArgs, true, nil
 					}
 				} else if c != 's' {
 					n, _ := strconv.ParseInt(arg, 0, 0)
@@ -392,12 +612,22 @@ func formatInto(sb *strings.Builder, format string, args []string) (int, error) 
 					farg = arg
 				}
 				if farg != nil {
+					// Go's fmt prints an error for widths over about ten million;
+					// fail properly on those over the limit.
+					width, _ := strconv.Atoi(strings.TrimLeft(string(fmts[1:]), "+- "))
+					if width > internal.MaxExpandSize {
+						return 0, false, errTooLarge
+					}
 					fmts = append(fmts, c)
 					fmt.Fprintf(sb, string(fmts), farg)
 				}
 				fmts = nil
+				// A format can repeat a large argument or width many times.
+				if sb.Len() > internal.MaxExpandSize {
+					return 0, false, errTooLarge
+				}
 			default:
-				return 0, fmt.Errorf("invalid format char: %c", c)
+				return 0, false, fmt.Errorf("invalid format char: %c", c)
 			}
 		case args != nil && c == '%':
 			// if args == nil, we are not doing format
@@ -408,26 +638,34 @@ func formatInto(sb *strings.Builder, format string, args []string) (int, error) 
 		}
 	}
 	if len(fmts) > 0 {
-		return 0, fmt.Errorf("missing format char")
+		return 0, false, fmt.Errorf("missing format char")
 	}
-	return initialArgs - len(args), nil
+	return initialArgs - len(args), false, nil
 }
 
-func (cfg *Config) fieldJoin(parts []fieldPart) string {
+// fieldJoin joins the parts of a field, failing if the result would exceed
+// [internal.MaxExpandSize].
+func (e *expander) fieldJoin(parts []fieldPart) (string, error) {
+	size := 0
+	for _, part := range parts {
+		if size += len(part.val); size > internal.MaxExpandSize {
+			return "", errTooLarge
+		}
+	}
 	switch len(parts) {
 	case 0:
-		return ""
+		return "", nil
 	case 1: // short-cut without a string copy
-		return parts[0].val
+		return parts[0].val, nil
 	}
-	sb := cfg.strBuilder()
+	sb := e.strBuilder()
 	for _, part := range parts {
 		sb.WriteString(part.val)
 	}
-	return sb.String()
+	return sb.String(), nil
 }
 
-func (cfg *Config) escapedGlobField(parts []fieldPart) (escaped string, glob bool) {
+func (e *expander) escapedGlobField(parts []fieldPart) (escaped string, glob bool) {
 	candidate := false
 	for _, part := range parts {
 		if part.quote == quoteNone && strings.ContainsAny(part.val, "*?[") {
@@ -438,17 +676,9 @@ func (cfg *Config) escapedGlobField(parts []fieldPart) (escaped string, glob boo
 	if !candidate {
 		return "", false
 	}
-	sb := cfg.strBuilder()
-	for _, part := range parts {
-		if part.quote > quoteNone {
-			sb.WriteString(pattern.QuoteMeta(part.val, 0))
-		} else {
-			sb.WriteString(part.val)
-		}
-	}
 	// Check the entire escaped word, as a bracket expression could span
 	// multiple unquoted parts, such as `[a$x` where x holds "]".
-	escaped = sb.String()
+	escaped = e.joinPattern(parts)
 	if pattern.HasMeta(escaped, 0) {
 		return escaped, true
 	}
@@ -471,60 +701,90 @@ func Fields(cfg *Config, words ...*syntax.Word) ([]string, error) {
 // command. This includes brace expansion, tilde expansion, parameter expansion,
 // command substitution, arithmetic expansion, quote removal, and globbing.
 func FieldsSeq(cfg *Config, words ...*syntax.Word) iter.Seq2[string, error] {
-	cfg = prepareConfig(cfg)
-	dir := cfg.envGet("PWD")
 	return func(yield func(string, error) bool) {
-		expandWord := func(w *syntax.Word) (stop bool) {
-			wfields, err := cfg.wordFields(w.Parts)
-			if err != nil {
-				yield("", err)
-				return true
-			}
-			for _, field := range wfields {
-				path, doGlob := cfg.escapedGlobField(field)
-				if doGlob && cfg.ReadDir2 != nil {
-					// Note that globbing requires keeping a slice state, so it doesn't
-					// really benefit from using an iterator.
-					matches, err := cfg.glob(dir, path)
-					if err != nil {
-						// We avoid [errors.As] as it allocates,
-						// and we know that [Config.glob] returns [pattern.Regexp] errors without wrapping.
-						if _, ok := err.(*pattern.SyntaxError); !ok {
-							yield("", err)
-							return true
-						}
-					} else if len(matches) > 0 || cfg.NullGlob {
-						for _, m := range matches {
-							if !yield(m, nil) {
-								return true
-							}
-						}
-						continue
-					}
-				}
-				if !yield(cfg.fieldJoin(field), nil) {
-					return true
-				}
-			}
+		e := newExpander(cfg)
+		defer e.release()
+		e.fieldsSeq(words, yield)
+	}
+}
+
+// fieldsSeq implements [FieldsSeq]. It is a separate method as a defer
+// alongside range-over-func loops would move more variables to the heap.
+func (e *expander) fieldsSeq(words []*syntax.Word, yield func(string, error) bool) {
+	dir := e.envGet("PWD")
+	// yieldField yields a field, failing once the fields would exceed
+	// [internal.MaxExpandSize] in total, as an expansion like {1..1000}$x
+	// can repeat a large value many times.
+	size := 0
+	yieldField := func(s string, err error) bool {
+		if size += len(s); err == nil && size > internal.MaxExpandSize {
+			err = errTooLarge
+		}
+		if err != nil {
+			yield("", err)
 			return false
 		}
-		for _, word := range words {
-			word := *word // make a copy, since SplitBraces replaces the Parts slice
-			if !syntax.SplitBraces(&word) {
-				if expandWord(&word) {
-					return
-				}
-				continue
-			}
-			for w, err := range BracesSeq(cfg, &word) {
+		return yield(s, nil)
+	}
+	expandWord := func(w *syntax.Word) (stop bool) {
+		wfields, err := e.wordFields(w.Parts)
+		if err != nil {
+			yield("", err)
+			return true
+		}
+		for _, field := range wfields {
+			path, doGlob := e.escapedGlobField(field)
+			if doGlob && (e.ReadDir2 != nil || e.ReadDir != nil) {
+				// Note that globbing requires keeping a slice state, so it doesn't
+				// really benefit from using an iterator.
+				matches, err := e.glob(dir, path)
 				if err != nil {
-					yield("", err)
-					return
-				}
-				if expandWord(w) {
-					return
+					// We avoid [errors.As] as it allocates,
+					// and we know that [expander.glob] returns [pattern.Regexp] errors without wrapping.
+					if _, ok := err.(*pattern.SyntaxError); !ok {
+						yield("", err)
+						return true
+					}
+				} else if len(matches) > 0 || e.NullGlob {
+					// The matches replace the field, already counted.
+					if e.fields += len(matches) - 1; e.fields > internal.MaxExpandFields {
+						yield("", errTooManyFields)
+						return true
+					}
+					for _, m := range matches {
+						if !yieldField(m, nil) {
+							return true
+						}
+					}
+					continue
 				}
 			}
+			if !yieldField(e.fieldJoin(field)) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, word := range words {
+		word := *word // make a copy, since SplitBraces replaces the Parts slice
+		if !syntax.SplitBraces(&word) {
+			if expandWord(&word) {
+				return
+			}
+			continue
+		}
+		if !bracesSeq(&word, func(w *syntax.Word, depth int, err error) bool {
+			if err != nil {
+				yield("", err)
+				return false
+			}
+			// Each word is expanded within the recursion of brace expansion.
+			e.depth += depth
+			stop := expandWord(w)
+			e.depth -= depth
+			return !stop
+		}) {
+			return
 		}
 	}
 }
@@ -543,21 +803,44 @@ const (
 	quoteSingle
 )
 
-func (cfg *Config) wordField(wps []syntax.WordPart, ql quoteLevel) ([]fieldPart, error) {
+// wordField expands a word into a single field. With assign set, tilde
+// prefixes may also follow and end at unquoted colons, as in an assignment.
+func (e *expander) wordField(wps []syntax.WordPart, ql quoteLevel, assign bool) ([]fieldPart, error) {
+	e.depth++
+	defer func() { e.depth-- }()
 	var field []fieldPart
 	for i, wp := range wps {
 		switch wp := wp.(type) {
 		case *syntax.Lit:
 			s := wp.Value
-			if i == 0 && ql == quoteNone {
-				if prefix, rest := cfg.expandUser(s, len(wps) > 1); prefix != "" {
-					// TODO: return two separate fieldParts,
-					// like in wordFields?
-					s = prefix + rest
+			if ql == quoteNone {
+				more := i < len(wps)-1
+				tilde := i == 0
+				for {
+					if tilde {
+						// The home directory may be empty, so check whether the tilde was consumed.
+						if prefix, rest := e.expandUser(s, more, assign); rest != s {
+							// Quoted, so that patterns match the home directory literally.
+							field = append(field, fieldPart{quote: quoteSingle, val: prefix})
+							s = rest
+						}
+					}
+					j := -1
+					if assign {
+						j = colonTilde(s)
+					}
+					if j < 0 {
+						break
+					}
+					var head string
+					field, head = appendUnescaped(field, s[:j])
+					field = append(field, fieldPart{val: head})
+					s, tilde = s[j:], true
 				}
+				field, s = appendUnescaped(field, s)
 			}
 			if (ql == quoteDouble || ql == quoteHeredoc) && strings.Contains(s, "\\") {
-				sb := cfg.strBuilder()
+				sb := e.strBuilder()
 				for i := 0; i < len(s); i++ {
 					b := s[i]
 					if b == '\\' && i+1 < len(s) {
@@ -576,50 +859,47 @@ func (cfg *Config) wordField(wps []syntax.WordPart, ql quoteLevel) ([]fieldPart,
 				}
 				s = sb.String()
 			}
-			s, _, _ = strings.Cut(s, "\x00") // TODO: why is this needed?
+			// The parser drops null bytes, but a hand-built [syntax.Lit] may
+			// contain them; end the string there, like Bash's C strings.
+			s, _, _ = strings.Cut(s, "\x00")
 			field = append(field, fieldPart{val: s})
 		case *syntax.SglQuoted:
 			fp := fieldPart{quote: quoteSingle, val: wp.Value}
 			if wp.Dollar {
-				fp.val, _, _ = Format(cfg, fp.val, nil)
-				fp.val, _, _ = strings.Cut(fp.val, "\x00") // cut the string if format included \x00
+				fp.val = e.ansiCQuoted(fp.val)
 			}
 			field = append(field, fp)
 		case *syntax.DblQuoted:
-			wfield, err := cfg.wordField(wp.Parts, quoteDouble)
-			if err != nil {
+			var err error
+			if field, err = e.appendDblQuoted(field, wp.Parts); err != nil {
 				return nil, err
 			}
-			for _, part := range wfield {
-				part.quote = quoteDouble
-				field = append(field, part)
-			}
 		case *syntax.ParamExp:
-			val, err := cfg.paramExp(wp)
+			val, err := e.paramExp(wp, ql != quoteNone)
 			if err != nil {
 				return nil, err
 			}
 			field = append(field, fieldPart{val: val})
 		case *syntax.CmdSubst:
-			val, err := cfg.cmdSubst(wp)
+			val, err := e.cmdSubst(wp)
 			if err != nil {
 				return nil, err
 			}
 			field = append(field, fieldPart{val: val})
 		case *syntax.ArithmExp:
-			n, err := Arithm(cfg, wp.X)
+			val, err := e.arithmExpansion(wp)
 			if err != nil {
 				return nil, err
 			}
-			field = append(field, fieldPart{val: strconv.Itoa(n)})
+			field = append(field, fieldPart{val: val})
 		case *syntax.ProcSubst:
-			path, err := cfg.ProcSubst(wp)
+			path, err := e.procSubst(wp)
 			if err != nil {
 				return nil, err
 			}
 			field = append(field, fieldPart{val: path})
 		case *syntax.ExtGlob:
-			// Like how [Config.wordFields] deals with [syntax.ExtGlob],
+			// Like how [expander.wordFields] deals with [syntax.ExtGlob],
 			// except that we allow these through even when [Config.ExtGlob]
 			// is false, as it only applies to pathname expansion.
 			field = append(field, fieldPart{val: wp.Op.String() + wp.Pattern.Value + ")"})
@@ -630,39 +910,66 @@ func (cfg *Config) wordField(wps []syntax.WordPart, ql quoteLevel) ([]fieldPart,
 	return field, nil
 }
 
-func (cfg *Config) cmdSubst(cs *syntax.CmdSubst) (string, error) {
-	if cfg.CmdSubst == nil {
+func (e *expander) procSubst(ps *syntax.ProcSubst) (string, error) {
+	if e.ProcSubst == nil {
+		return "", UnexpectedProcessError{Node: ps}
+	}
+	return e.ProcSubst(ps)
+}
+
+func (e *expander) arithmExpansion(ae *syntax.ArithmExp) (string, error) {
+	if ae.Unsigned { // mksh's $((# expr))
+		return "", internal.Fatalf("unsupported")
+	}
+	n, err := e.arithmExp(ae.X)
+	if err != nil {
+		return "", err
+	}
+	return strconv.Itoa(n), nil
+}
+
+func (e *expander) cmdSubst(cs *syntax.CmdSubst) (string, error) {
+	if e.CmdSubst == nil {
 		return "", UnexpectedCommandError{Node: cs}
 	}
-	sb := cfg.strBuilder()
-	if err := cfg.CmdSubst(sb, cs); err != nil {
+	sb := e.strBuilder()
+	if err := e.CmdSubst(nestingWriter{e}, cs); err != nil {
 		return "", err
+	}
+	if e.substFailed {
+		return "", errTooLarge // even if the handler ignored the write error
 	}
 	out := sb.String()
 	out = strings.ReplaceAll(out, "\x00", "")
 	return strings.TrimRight(out, "\n"), nil
 }
 
-func (cfg *Config) wordFields(wps []syntax.WordPart) ([][]fieldPart, error) {
-	fields := cfg.fieldsAlloc[:0]
-	curField := cfg.fieldAlloc[:0]
+func (e *expander) wordFields(wps []syntax.WordPart) ([][]fieldPart, error) {
+	fields := e.fieldsAlloc[:0]
+	curField := e.fieldAlloc[:0]
 	allowEmpty := false
-	flush := func() {
-		if len(curField) == 0 {
-			return
+	// flush ends the current field, if any,
+	// reporting false once there are too many fields.
+	flush := func() bool {
+		if len(curField) > 0 {
+			fields = append(fields, curField)
+			curField = nil
+			e.fields++
 		}
-		fields = append(fields, curField)
-		curField = nil
+		return e.fields <= internal.MaxExpandFields
 	}
-	splitAdd := func(val string) {
+	// splitAdd adds val, split into fields, reporting false like flush.
+	splitAdd := func(val string) bool {
 		fieldStart := -1
 		for i, r := range val {
-			if cfg.ifsRune(r) {
+			if e.ifsRune(r) {
 				if fieldStart >= 0 { // ending a field
 					curField = append(curField, fieldPart{val: val[fieldStart:i]})
 					fieldStart = -1
 				}
-				flush()
+				if !flush() {
+					return false
+				}
 			} else {
 				if fieldStart < 0 { // starting a new field
 					fieldStart = i
@@ -672,109 +979,159 @@ func (cfg *Config) wordFields(wps []syntax.WordPart) ([][]fieldPart, error) {
 		if fieldStart >= 0 { // ending a field without IFS
 			curField = append(curField, fieldPart{val: val[fieldStart:]})
 		}
+		return true
 	}
 	for i, wp := range wps {
 		switch wp := wp.(type) {
 		case *syntax.Lit:
 			s := wp.Value
 			if i == 0 {
-				prefix, rest := cfg.expandUser(s, len(wps) > 1)
+				prefix, rest := e.expandUser(s, len(wps) > 1, false)
 				curField = append(curField, fieldPart{
 					quote: quoteSingle,
 					val:   prefix,
 				})
 				s = rest
 			}
-			// Escaped characters are quoted, so that they aren't
-			// treated as metacharacters when globbing.
-			for {
-				i := strings.IndexByte(s, '\\')
-				if i < 0 || i == len(s)-1 {
-					break // a trailing backslash is kept as-is
-				}
-				_, size := utf8.DecodeRuneInString(s[i+1:])
-				curField = append(curField,
-					fieldPart{val: s[:i]},
-					fieldPart{quote: quoteSingle, val: s[i+1 : i+1+size]},
-				)
-				s = s[i+1+size:]
-			}
+			curField, s = appendUnescaped(curField, s)
 			curField = append(curField, fieldPart{val: s})
 		case *syntax.SglQuoted:
 			allowEmpty = true
 			fp := fieldPart{quote: quoteSingle, val: wp.Value}
 			if wp.Dollar {
-				fp.val, _, _ = Format(cfg, fp.val, nil)
-				fp.val, _, _ = strings.Cut(fp.val, "\x00") // cut the string if format included \x00
+				fp.val = e.ansiCQuoted(fp.val)
 			}
 			curField = append(curField, fp)
 		case *syntax.DblQuoted:
-			if len(wp.Parts) == 1 {
-				pe, _ := wp.Parts[0].(*syntax.ParamExp)
-				elems, err := cfg.quotedElemFields(pe)
-				if err != nil {
-					return nil, err
-				}
-				if elems != nil {
-					for i, elem := range elems {
-						if i > 0 {
-							flush()
+			// A list expansion like "${a[@]}" produces one field per
+			// element, and zero fields when the list is empty.
+			// Within a longer string like "x${a[@]}y", the other parts
+			// join the first and last elements. Like in Bash, the string
+			// produces an empty field unless it holds such a list and
+			// expands to nothing, so that "$@$x" produces no fields when
+			// there are no parameters and x is empty.
+			start := len(curField)
+			list, listElems := false, false
+			// A word used by an operator, as in "${x-word}", continues
+			// the string, and any list in it splits fields just the same,
+			// but it does not allow the string to produce no fields.
+			var appendParts func(parts []syntax.WordPart, operand bool) error
+			appendParts = func(parts []syntax.WordPart, operand bool) error {
+				for j, part := range parts {
+					if dq, ok := part.(*syntax.DblQuoted); ok && operand {
+						if err := appendParts(dq.Parts, true); err != nil {
+							return err
 						}
-						curField = append(curField, fieldPart{
-							quote: quoteDouble,
-							val:   elem,
-						})
+						continue
 					}
-					continue
+					pe, ok := part.(*syntax.ParamExp)
+					if !ok {
+						var err error
+						if curField, err = e.appendDblQuoted(curField, parts[j:j+1]); err != nil {
+							return err
+						}
+						continue
+					}
+					p, err := e.resolveParam(pe)
+					if err != nil {
+						return err
+					}
+					if word, ok, err := e.operandWord(pe, &p); err != nil {
+						return err
+					} else if ok {
+						if word != nil {
+							e.depth++
+							err := appendParts(word.Parts, true)
+							e.depth--
+							if err != nil {
+								return err
+							}
+						}
+						continue
+					}
+					elems, star, err := e.quotedElemFields(pe, p)
+					if err != nil {
+						return err
+					}
+					if elems != nil {
+						if !star && !operand {
+							list = true
+							listElems = listElems || len(elems) > 0
+						}
+						for k, elem := range elems {
+							if k > 0 && !flush() {
+								return errTooManyFields
+							}
+							curField = append(curField, fieldPart{
+								quote: quoteDouble,
+								val:   elem,
+							})
+						}
+						continue
+					}
+					val, err := e.paramExpResolved(pe, p, true)
+					if err != nil {
+						return err
+					}
+					curField = append(curField, fieldPart{quote: quoteDouble, val: val})
 				}
+				return nil
 			}
-			allowEmpty = true
-			wfield, err := cfg.wordField(wp.Parts, quoteDouble)
+			if err := appendParts(wp.Parts, false); err != nil {
+				return nil, err
+			}
+			if list && !listElems && !slices.ContainsFunc(curField[start:], func(part fieldPart) bool { return part.val != "" }) {
+				curField = curField[:start] // the empty parts produce no field
+			} else {
+				allowEmpty = true
+			}
+		case *syntax.ParamExp:
+			p, err := e.resolveParam(wp)
 			if err != nil {
 				return nil, err
 			}
-			for _, part := range wfield {
-				part.quote = quoteDouble
-				curField = append(curField, part)
-			}
-		case *syntax.ParamExp:
-			if elems, ok := cfg.unquotedElemFields(wp); ok {
+			if elems, ok := e.unquotedElemFields(wp, p); ok {
 				// Unquoted "*" or "@" expansions produce one field per
 				// element; joining and re-splitting them would lose
 				// fields when IFS is empty.
 				for j, elem := range elems {
-					if j > 0 {
-						flush()
+					if (j > 0 && !flush()) || !splitAdd(elem) {
+						return nil, errTooManyFields
 					}
-					splitAdd(elem)
 				}
 				continue
 			}
-			val, err := cfg.paramExp(wp)
+			val, err := e.paramExpResolved(wp, p, false)
 			if err != nil {
 				return nil, err
 			}
-			splitAdd(val)
+			if !splitAdd(val) {
+				return nil, errTooManyFields
+			}
 		case *syntax.CmdSubst:
-			val, err := cfg.cmdSubst(wp)
+			val, err := e.cmdSubst(wp)
 			if err != nil {
 				return nil, err
 			}
-			splitAdd(val)
+			if !splitAdd(val) {
+				return nil, errTooManyFields
+			}
 		case *syntax.ArithmExp:
-			n, err := Arithm(cfg, wp.X)
+			val, err := e.arithmExpansion(wp)
 			if err != nil {
 				return nil, err
 			}
-			curField = append(curField, fieldPart{val: strconv.Itoa(n)})
+			curField = append(curField, fieldPart{val: val})
 		case *syntax.ProcSubst:
-			path, err := cfg.ProcSubst(wp)
+			path, err := e.procSubst(wp)
 			if err != nil {
 				return nil, err
 			}
-			splitAdd(path)
+			if !splitAdd(path) {
+				return nil, errTooManyFields
+			}
 		case *syntax.ExtGlob:
-			if !cfg.ExtGlob {
+			if !e.ExtGlob {
 				return nil, fmt.Errorf("extended globbing operator used without the \"extglob\" option set")
 			}
 			// We don't translate or interpret the pattern here in any way;
@@ -789,88 +1146,174 @@ func (cfg *Config) wordFields(wps []syntax.WordPart) ([][]fieldPart, error) {
 			panic(fmt.Sprintf("unhandled word part: %T", wp))
 		}
 	}
-	flush()
 	if allowEmpty && len(fields) == 0 {
-		fields = append(fields, curField)
+		curField = append(curField, fieldPart{}) // an empty field
+	}
+	if !flush() {
+		return nil, errTooManyFields
 	}
 	return fields, nil
+}
+
+// appendUnescaped appends the parts of an unquoted literal up to its last
+// backslash escape, returning the rest. Each escaped character is quoted,
+// so that it is not treated as a metacharacter when globbing. A trailing
+// backslash is kept as-is.
+func appendUnescaped(parts []fieldPart, s string) ([]fieldPart, string) {
+	for {
+		before, escaped, after, ok := internal.CutEscape(s)
+		if !ok {
+			return parts, s
+		}
+		parts = append(parts,
+			fieldPart{val: before},
+			fieldPart{quote: quoteSingle, val: escaped},
+		)
+		s = after
+	}
 }
 
 // listElems returns the elements of a "*" or "@" expansion of a list, like
 // $@ or ${arr[*]}, with star set for the "*" forms which join into a single
 // field when quoted. ok is false for any other parameter expansion.
-func (cfg *Config) listElems(pe *syntax.ParamExp) (elems []string, star, ok bool) {
-	if pe.Param == nil { // e.g. zsh's ${}; paramExp rejects it
-		return nil, false, false
-	}
-	switch name := pe.Param.Value; name {
+func (e *expander) listElems(pe *syntax.ParamExp, p param) (elems []string, star, ok bool) {
+	switch p.name {
 	case "*", "@":
-		return cfg.sliceElems(pe, cfg.Env.Get(name).List, nil, true), name == "*", true
+		return e.sliceElems(pe, p.vr.List, nil, true), p.name == "*", true
 	}
-	switch lit := nodeLit(pe.Index); lit {
+	switch lit := nodeLit(p.index); lit {
 	case "@", "*":
-		switch vr := cfg.Env.Get(pe.Param.Value); vr.Kind {
+		switch vr := p.vr; vr.Kind {
 		case Indexed:
-			return cfg.sliceElems(pe, vr.List, vr.Indexes, false), lit == "*", true
+			return e.sliceElems(pe, vr.List, vr.Indexes, false), lit == "*", true
 		case Associative:
-			return slices.Sorted(maps.Values(vr.Map)), lit == "*", true
+			return vr.assocVals(), lit == "*", true
 		}
 	}
 	return nil, false, false
 }
 
+// colonTilde returns the index of the first tilde in an unquoted literal
+// which follows a colon not escaped by a backslash, or -1 if there is none.
+func colonTilde(s string) int {
+	for i := 0; i < len(s)-1; i++ {
+		switch {
+		case s[i] == '\\':
+			i++
+		case s[i] == ':' && s[i+1] == '~':
+			return i + 1
+		}
+	}
+	return -1
+}
+
+// appendDblQuoted appends the field parts of a double-quoted string.
+func (e *expander) appendDblQuoted(field []fieldPart, wps []syntax.WordPart) ([]fieldPart, error) {
+	wfield, err := e.wordField(wps, quoteDouble, false)
+	if err != nil {
+		return nil, err
+	}
+	for _, part := range wfield {
+		part.quote = quoteDouble
+		field = append(field, part)
+	}
+	return field, nil
+}
+
 // unquotedElemFields returns the elements of an unquoted "*" or "@" list
-// expansion like $* or ${foo[@]}; ok is false for any other expansion.
-func (cfg *Config) unquotedElemFields(pe *syntax.ParamExp) ([]string, bool) {
-	if pe.Excl || pe.Length || pe.Width || pe.IsSet || pe.Repl != nil || pe.Exp != nil {
+// expansion like $* or ${foo[@]}, given its resolved parameter;
+// ok is false for any other expansion.
+func (e *expander) unquotedElemFields(pe *syntax.ParamExp, p param) (elems []string, ok bool) {
+	if !mayExpandList(pe) || pe.Length || pe.Width || pe.IsSet || pe.Repl != nil || pe.Exp != nil {
 		return nil, false
 	}
-	elems, _, ok := cfg.listElems(pe)
+	if namesExp(pe) {
+		return nil, false
+	}
+	elems, _, ok = e.listElems(pe, p)
 	return elems, ok
 }
 
 // quotedElemFields returns the list of elements resulting from a quoted
-// parameter expansion that should be treated especially, like "${foo[@]}".
-// The result is nil for any other parameter expansion.
-func (cfg *Config) quotedElemFields(pe *syntax.ParamExp) ([]string, error) {
-	if pe == nil || pe.Param == nil || pe.Length || pe.Width || pe.IsSet {
-		return nil, nil
+// parameter expansion that should be treated especially, like "${foo[@]}",
+// given its resolved parameter. The result is nil for any other parameter
+// expansion. The "*" forms like "${foo[*]}" join the elements into a single
+// one and report star.
+func (e *expander) quotedElemFields(pe *syntax.ParamExp, p param) (elems []string, star bool, err error) {
+	if !mayExpandList(pe) || pe.Length || pe.Width || pe.IsSet {
+		return nil, false, nil
 	}
-	name := pe.Param.Value
-	if pe.Excl {
+	if namesExp(pe) {
 		switch pe.Names {
 		case syntax.NamesPrefixWords: // "${!prefix@}"
-			return cfg.namesByPrefix(pe.Param.Value), nil
+			return e.namesByPrefix(pe.Param.Value), false, nil
 		case syntax.NamesPrefix: // "${!prefix*}"
-			return nil, nil
+			return nil, false, nil
 		}
 		switch nodeLit(pe.Index) {
 		case "@": // "${!name[@]}"
-			switch vr := cfg.Env.Get(name); vr.Kind {
+			switch vr := p.vr; vr.Kind {
 			case Indexed:
-				return vr.indexedKeys(), nil
+				return vr.indexedKeys(), false, nil
 			case Associative:
-				return slices.Collect(maps.Keys(vr.Map)), nil
+				return vr.assocKeys(), false, nil
 			}
 		}
-		return nil, nil
+		return nil, false, nil
 	}
-	if elems, star, ok := cfg.listElems(pe); ok {
-		// Operators like "${foo[@]#prefix}" apply to each element.
-		elems, err := cfg.perElemOps(pe, elems)
-		if err != nil {
-			return nil, err
+	elems, star, ok := e.listElems(pe, p)
+	if !ok {
+		if nodeLit(p.index) == "@" && !overridingUnset(pe) && !p.vr.IsSet() {
+			// An unset "${name[@]}" produces zero fields, like an empty array.
+			return []string{}, false, nil
 		}
-		if star {
-			return []string{cfg.ifsJoin(elems)}, nil
+		return nil, false, nil
+	}
+	if elems == nil {
+		elems = []string{} // an empty list still produces zero fields
+	}
+	var arg string
+	if pe.Exp != nil {
+		if arg, err = e.expArg(pe.Exp, true); err != nil {
+			return nil, false, err
 		}
-		return elems, nil
+		switch op := pe.Exp.Op; op {
+		case syntax.ErrorUnset, syntax.ErrorUnsetOrNull:
+			// Like in [expander.operandWord], the list is tested as a whole.
+			null := op == syntax.ErrorUnsetOrNull && e.joinsNull(elems, star)
+			if testParamOp(op, len(elems) > 0, null) == testFail {
+				return nil, false, UnsetParameterError{Node: pe, Message: arg}
+			}
+		case syntax.OtherParamOps:
+			if elems, err = e.listParamOp(arg, p, elems, star); err != nil {
+				return nil, false, err
+			}
+		}
 	}
-	if nodeLit(pe.Index) == "@" && !cfg.Env.Get(name).IsSet() {
-		// An unset "${name[@]}" produces zero fields, like an empty array.
-		return []string{}, nil
+	// Operators like "${foo[@]#prefix}" apply to each element.
+	elems, err = e.perElemOps(pe, arg, elems)
+	if err != nil {
+		return nil, false, err
 	}
-	return nil, nil
+	if star {
+		joined, err := e.ifsJoin(elems)
+		return []string{joined}, true, err
+	}
+	return elems, false, nil
+}
+
+// slicePos clamps a slice offset or length n to a sequence of the given size,
+// where a negative n counts from the end.
+func slicePos(n, size int) int {
+	if n < 0 {
+		n = size + n
+		if n < 0 {
+			n = size
+		}
+	} else if n > size {
+		n = size
+	}
+	return n
 }
 
 // sliceElems applies ${var:offset:length} slicing to a list of elements.
@@ -880,26 +1323,15 @@ func (cfg *Config) quotedElemFields(pe *syntax.ParamExp) ([]string, error) {
 // count from $# + 1, so $0 is reachable via large enough negative values.
 // A non-nil indexes records the index of each element in a sparse array;
 // see [Variable.Indexes].
-func (cfg *Config) sliceElems(pe *syntax.ParamExp, elems []string, indexes []int, positional bool) []string {
+func (e *expander) sliceElems(pe *syntax.ParamExp, elems []string, indexes []int, positional bool) []string {
 	if pe.Slice == nil {
 		return elems
 	}
 	if positional {
-		elems = append([]string{cfg.Env.Get("0").Str}, elems...)
-	}
-	slicePos := func(n int) int {
-		if n < 0 {
-			n = len(elems) + n
-			if n < 0 {
-				n = len(elems)
-			}
-		} else if n > len(elems) {
-			n = len(elems)
-		}
-		return n
+		elems = append([]string{e.Env.Get("0").Str}, elems...)
 	}
 	if pe.Slice.Offset != nil {
-		offset, err := Arithm(cfg, pe.Slice.Offset)
+		offset, err := e.arithm(pe.Slice.Offset)
 		if err != nil {
 			return elems
 		}
@@ -916,29 +1348,35 @@ func (cfg *Config) sliceElems(pe *syntax.ParamExp, elems []string, indexes []int
 			pos, _ := slices.BinarySearch(indexes, offset)
 			elems = elems[pos:]
 		} else {
-			elems = elems[slicePos(offset):]
+			elems = elems[slicePos(offset, len(elems)):]
 		}
 	}
 	if pe.Slice.Length != nil {
-		length, err := Arithm(cfg, pe.Slice.Length)
+		length, err := e.arithm(pe.Slice.Length)
 		if err != nil {
 			return elems
 		}
-		elems = elems[:slicePos(length)]
+		elems = elems[:slicePos(length, len(elems))]
 	}
 	return elems
 }
 
-func (cfg *Config) expandUser(field string, moreFields bool) (prefix, rest string) {
+// expandUser expands a tilde prefix at the start of an unquoted literal,
+// which ends at the first slash, or also at a colon with assign set.
+func (e *expander) expandUser(field string, moreFields, assign bool) (prefix, rest string) {
 	name, ok := strings.CutPrefix(field, "~")
 	if !ok {
 		// No tilde prefix to expand, e.g. "foo".
 		return "", field
 	}
-	i := strings.IndexByte(name, '/')
+	end := "/"
+	if assign {
+		end = "/:"
+	}
+	i := strings.IndexAny(name, end)
 	if i < 0 && moreFields {
 		// There is a tilde prefix, but followed by more fields, e.g. "~'foo'".
-		// We only proceed if an unquoted slash was found in this field, e.g. "~/'foo'".
+		// We only proceed if the prefix ended in this field, e.g. "~/'foo'".
 		return "", field
 	}
 	if i >= 0 {
@@ -949,14 +1387,14 @@ func (cfg *Config) expandUser(field string, moreFields bool) (prefix, rest strin
 		// Current user; try via "HOME", otherwise fall back to the
 		// system's appropriate home dir env var. Don't use os/user, as
 		// that's overkill. We can't use [os.UserHomeDir], because we want
-		// to use cfg.Env, and we always want to check "HOME" first.
+		// to use e.Env, and we always want to check "HOME" first.
 
-		if vr := cfg.Env.Get("HOME"); vr.IsSet() {
+		if vr := e.Env.Get("HOME"); vr.IsSet() {
 			return vr.String(), rest
 		}
 
 		if runtime.GOOS == "windows" {
-			if vr := cfg.Env.Get("USERPROFILE"); vr.IsSet() {
+			if vr := e.Env.Get("USERPROFILE"); vr.IsSet() {
 				return vr.String(), rest
 			}
 		}
@@ -966,7 +1404,7 @@ func (cfg *Config) expandUser(field string, moreFields bool) (prefix, rest strin
 	// Not the current user; try via "HOME <name>", otherwise fall back to
 	// os/user. There isn't a way to lookup user home dirs without cgo.
 
-	if vr := cfg.Env.Get("HOME " + name); vr.IsSet() {
+	if vr := e.Env.Get("HOME " + name); vr.IsSet() {
 		return vr.String(), rest
 	}
 
@@ -977,13 +1415,25 @@ func (cfg *Config) expandUser(field string, moreFields bool) (prefix, rest strin
 	return u.HomeDir, rest
 }
 
-func findAllIndex(pat, name string, n int) [][]int {
+// compilePattern compiles a shell pattern into a regular expression,
+// or returns nil if it cannot. An anchor of '#' or '%' anchors the
+// pattern at the start or end of the string.
+func compilePattern(pat string, anchor byte) *regexp.Regexp {
 	expr, err := pattern.Regexp(pat, 0)
 	if err != nil {
 		return nil
 	}
-	rx := regexp.MustCompile(expr)
-	return rx.FindAllStringIndex(name, n)
+	switch anchor {
+	case '#':
+		expr = "^(?:" + expr + ")"
+	case '%':
+		expr = "(?:" + expr + ")$"
+	}
+	rx, err := regexp.Compile(expr)
+	if err != nil {
+		return nil
+	}
+	return rx
 }
 
 var (
@@ -993,35 +1443,59 @@ var (
 
 // pathJoin2 is a simpler version of [filepath.Join] without cleaning the result,
 // since that's needed for globbing.
-func pathJoin2(elem1, elem2 string) string {
+func pathJoin2(sep, elem1, elem2 string) string {
 	if elem1 == "" {
 		return elem2
 	}
-	if strings.HasSuffix(elem1, string(filepath.Separator)) {
+	if strings.HasSuffix(elem1, sep) {
 		return elem1 + elem2
 	}
-	return elem1 + string(filepath.Separator) + elem2
+	return elem1 + sep + elem2
 }
 
 // pathSplit splits a file path into its elements, retaining empty ones. Before
-// splitting, slashes are replaced with [filepath.Separator], so that splitting
-// Unix paths on Windows works as well.
-func pathSplit(path string) []string {
-	path = filepath.FromSlash(path)
-	return strings.Split(path, string(filepath.Separator))
+// splitting, slashes are replaced with the OS separator, so that splitting
+// Unix paths on Windows works as well, unless sep is a slash already.
+func pathSplit(sep, path string) []string {
+	if sep != "/" {
+		path = filepath.FromSlash(path)
+	}
+	return strings.Split(path, sep)
 }
 
-func (cfg *Config) glob(base, pat string) ([]string, error) {
-	parts := pathSplit(pat)
+// unescapeMeta returns the single name which a pattern without metacharacters
+// matches, removing each backslash which escapes the next character.
+// Like in Bash, a trailing backslash is removed as well.
+func unescapeMeta(pat string) string {
+	if !strings.Contains(pat, `\`) {
+		return pat
+	}
+	var sb strings.Builder
+	sb.Grow(len(pat))
+	for i := 0; i < len(pat); i++ {
+		if pat[i] == '\\' {
+			if i++; i == len(pat) {
+				break
+			}
+		}
+		sb.WriteByte(pat[i])
+	}
+	return sb.String()
+}
+
+func (e *expander) glob(base, pat string) ([]string, error) {
+	ps := internal.PathsFor(base)
+	sep := ps.Separator()
+	parts := pathSplit(sep, pat)
 	matches := []string{""}
-	if filepath.IsAbs(pat) {
+	if ps.IsAbs(pat) {
 		if parts[0] == "" {
 			// unix-like
-			matches[0] = string(filepath.Separator)
+			matches[0] = sep
 		} else {
 			// windows (for some reason it won't work without the
 			// trailing separator)
-			matches[0] = parts[0] + string(filepath.Separator)
+			matches[0] = parts[0] + sep
 		}
 		parts = parts[1:]
 	}
@@ -1042,23 +1516,24 @@ func (cfg *Config) glob(base, pat string) ([]string, error) {
 		switch {
 		case part == "", part == ".", part == "..":
 			for i, dir := range matches {
-				matches[i] = pathJoin2(dir, part)
+				matches[i] = pathJoin2(sep, dir, part)
 			}
 			continue
 		case !pattern.HasMeta(part, 0):
+			part = unescapeMeta(part)
 			var newMatches []string
 			for _, dir := range matches {
 				match := dir
-				if !filepath.IsAbs(match) {
-					match = filepath.Join(base, match)
+				if !ps.IsAbs(match) {
+					match = ps.Join(base, match)
 				}
-				match = pathJoin2(match, part)
+				match = pathJoin2(sep, match, part)
 				// We can't use [Config.ReadDir2] on the parent and match the directory
 				// entry by name, because short paths on Windows break that.
 				// Our only option is to [Config.ReadDir2] on the directory entry itself,
 				// which can be wasteful if we only want to see if it exists,
 				// but at least it's correct in all scenarios.
-				if _, err := cfg.ReadDir2(match); err != nil {
+				if _, err := e.readDir2(match); err != nil {
 					if errors.Is(err, syscall.ENOTDIR) {
 						// Reading a regular file as a directory.
 						// Note that on Windows this error also satisfies
@@ -1071,59 +1546,83 @@ func (cfg *Config) glob(base, pat string) ([]string, error) {
 						continue // exists but not a directory
 					}
 				}
-				newMatches = append(newMatches, pathJoin2(dir, part))
+				newMatches = append(newMatches, pathJoin2(sep, dir, part))
 			}
 			matches = newMatches
 			continue
-		case part == "**" && cfg.GlobStar:
+		case part == "**" && e.GlobStar:
+			next := i + 1 // the next non-empty path element
+			for next < len(parts) && parts[next] == "" {
+				next++
+			}
+			if next < len(parts) && parts[next] == "**" {
+				// Like Bash, treat consecutive "**" as one, even with
+				// extra slashes between them, as each would walk
+				// the entire tree and repeat matches.
+				continue
+			}
 			// Find all recursive matches for "**".
 			// Note that we need the results to be in depth-first order,
 			// and to avoid recursion, we use a slice as a stack.
 			// Since we pop from the back, we populate the stack backwards.
-			stack := make([]string, 0, len(matches))
+			type walkDir struct {
+				path string
+				link bool
+			}
+			stack := make([]walkDir, 0, len(matches))
 			for _, match := range slices.Backward(matches) {
 				// "a/**" should match "a/ a/b a/b/cfg ...";
 				// note how the zero-match case there has a trailing separator.
-				stack = append(stack, pathJoin2(match, ""))
+				stack = append(stack, walkDir{path: pathJoin2(sep, match, "")})
 			}
+			// Like Bash, don't walk symbolic links, which may form loops,
+			// and only match them when "**" is the last path element.
+			last := next == len(parts)
 			matches = matches[:0]
-			var newMatches []string // to reuse its capacity
 			for len(stack) > 0 {
 				dir := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
-				matches = append(matches, dir)
+				matches = append(matches, dir.path)
+				if dir.link {
+					continue
+				}
 
 				// If dir is not a directory, we keep the stack as-is and continue.
-				newMatches = newMatches[:0]
 				rx := rxGlobStar.MatchString
-				if cfg.DotGlob {
+				if e.DotGlob {
 					rx = rxGlobStarDotGlob.MatchString
 				}
-				newMatches, _ = cfg.globDir(base, dir, rx, wantDir, newMatches)
-				for _, match := range slices.Backward(newMatches) {
-					stack = append(stack, match)
-				}
+				n := len(stack)
+				e.globDir(ps, base, dir.path, rx, wantDir, last, func(path string, link bool) {
+					stack = append(stack, walkDir{path: path, link: link})
+				})
+				slices.Reverse(stack[n:])
 			}
 			continue
 		}
 		mode := pattern.Filenames | pattern.EntireString | pattern.NoGlobStar
-		if cfg.NoCaseGlob {
+		if e.NoCaseGlob {
 			mode |= pattern.NoGlobCase
 		}
-		if cfg.DotGlob {
+		if e.DotGlob {
 			mode |= pattern.GlobLeadingDot
 		}
-		if cfg.ExtGlob {
+		if e.ExtGlob {
 			mode |= pattern.ExtendedOperators
 		}
 		matcher, err := internal.ExtendedPatternMatcher(part, mode)
-		if err != nil {
+		if err == internal.ErrPatternTooLarge {
+			// No file name is nearly as long as a pattern which cannot be
+			// compiled, so treat it like any other without matches.
+			return nil, nil
+		} else if err != nil {
 			return nil, err
 		}
 		var newMatches []string
 		for _, dir := range matches {
-			newMatches, err = cfg.globDir(base, dir, matcher, wantDir, newMatches)
-			if err != nil {
+			if err := e.globDir(ps, base, dir, matcher, wantDir, true, func(path string, _ bool) {
+				newMatches = append(newMatches, path)
+			}); err != nil {
 				return nil, err
 			}
 		}
@@ -1139,27 +1638,34 @@ func (cfg *Config) glob(base, pat string) ([]string, error) {
 	return matches, nil
 }
 
-func (cfg *Config) globDir(base, dir string, matcher func(string) bool, wantDir bool, matches []string) ([]string, error) {
+// globDir calls match with the path of each entry in dir accepted by matcher,
+// only including directories if wantDir is set and symbolic links if links is set,
+// and whether the entry is a symbolic link.
+func (e *expander) globDir(ps internal.Paths, base, dir string, matcher func(string) bool, wantDir, links bool, match func(path string, link bool)) error {
 	fullDir := dir
-	if !filepath.IsAbs(dir) {
-		fullDir = filepath.Join(base, dir)
+	if !ps.IsAbs(dir) {
+		fullDir = ps.Join(base, dir)
 	}
-	infos, err := cfg.ReadDir2(fullDir)
+	infos, err := e.readDir2(fullDir)
 	if err != nil {
-		// We still want to return matches, for the sake of reusing slices.
-		return matches, err
+		return err
 	}
 	for _, info := range infos {
 		name := info.Name()
+		mode := info.Type()
+		link := mode&os.ModeSymlink != 0
+		if link && !links {
+			continue
+		}
 		if !wantDir {
 			// No filtering.
-		} else if mode := info.Type(); mode&os.ModeSymlink != 0 {
+		} else if link {
 			// We need to know if the symlink points to a directory.
 			// This requires an extra syscall, as [Config.ReadDir] on the parent directory
 			// does not follow symlinks for each of the directory entries.
 			// ReadDir is somewhat wasteful here, as we only want its error result,
-			// but we could try to reuse its result as per the TODO in [Config.glob].
-			if _, err := cfg.ReadDir2(filepath.Join(fullDir, info.Name())); err != nil {
+			// but we could try to reuse its result as per the TODO in [expander.glob].
+			if _, err := e.readDir2(ps.Join(fullDir, name)); err != nil {
 				continue
 			}
 		} else if !mode.IsDir() {
@@ -1167,10 +1673,10 @@ func (cfg *Config) globDir(base, dir string, matcher func(string) bool, wantDir 
 			continue
 		}
 		if matcher(name) {
-			matches = append(matches, pathJoin2(dir, name))
+			match(pathJoin2(ps.Separator(), dir, name), link)
 		}
 	}
-	return matches, nil
+	return nil
 }
 
 // ReadFields splits and returns n fields from s, like the "read" shell builtin.
@@ -1179,66 +1685,86 @@ func (cfg *Config) globDir(base, dir string, matcher func(string) bool, wantDir 
 // The config specifies shell expansion options; nil behaves the same as an
 // empty config.
 func ReadFields(cfg *Config, s string, n int, raw bool) []string {
-	cfg = prepareConfig(cfg)
-	type pos struct {
-		start, end int
-	}
-	var fpos []pos
+	e := newExpander(cfg)
+	defer e.release()
 
-	runes := make([]rune, 0, len(s))
-	infield := false
+	// Decode the line, where a backslash escapes the next character unless raw.
+	type char struct {
+		r   rune
+		esc bool
+	}
+	chars := make([]char, 0, len(s))
 	esc := false
 	for _, r := range s {
-		if infield {
-			if cfg.ifsRune(r) && (raw || !esc) {
-				fpos[len(fpos)-1].end = len(runes)
-				infield = false
-			}
-		} else {
-			if !cfg.ifsRune(r) && (raw || !esc) {
-				fpos = append(fpos, pos{start: len(runes), end: -1})
-				infield = true
-			}
-		}
-		if r == '\\' {
-			if raw || esc {
-				runes = append(runes, r)
-			}
-			esc = !esc
+		if r == '\\' && !raw && !esc {
+			esc = true
 			continue
 		}
-		runes = append(runes, r)
+		chars = append(chars, char{r, esc})
 		esc = false
 	}
-	if len(fpos) == 0 {
-		return nil
+	isIFS := func(c char) bool { return !c.esc && e.ifsRune(c.r) }
+	isSpace := func(c char) bool { return !c.esc && e.ifsWhitespace(c.r) }
+	skipSpace := func(cs []char) []char {
+		for len(cs) > 0 && isSpace(cs[0]) {
+			cs = cs[1:]
+		}
+		return cs
 	}
-	if infield {
-		fpos[len(fpos)-1].end = len(runes)
+	text := func(cs []char) string {
+		sb := e.strBuilder()
+		sb.Grow(len(cs))
+		for _, c := range cs {
+			sb.WriteRune(c.r)
+		}
+		return sb.String()
+	}
+	// word extracts the next field like Bash: it skips leading IFS
+	// whitespace, takes the characters up to an IFS character, and
+	// consumes that delimiter along with any IFS whitespace around it.
+	word := func(cs []char) ([]char, []char) {
+		cs = skipSpace(cs)
+		i := 0
+		for i < len(cs) && !isIFS(cs[i]) {
+			i++
+		}
+		w, cs := cs[:i], cs[i:]
+		if len(cs) > 0 {
+			if isSpace(cs[0]) {
+				cs = skipSpace(cs)
+				if len(cs) > 0 && isIFS(cs[0]) {
+					cs = skipSpace(cs[1:])
+				}
+			} else {
+				cs = skipSpace(cs[1:])
+			}
+		}
+		return w, cs
 	}
 
-	switch {
-	case n == 1:
-		// The single field spans the whole line minus leading and trailing
-		// IFS whitespace; anything outside the fields is already IFS.
-		lo, hi := 0, len(runes)
-		for lo < fpos[0].start && cfg.ifsWhitespace(runes[lo]) {
-			lo++
+	var fields []string
+	var w []char
+	if n < 0 {
+		for len(skipSpace(chars)) > 0 {
+			w, chars = word(chars)
+			fields = append(fields, text(w))
 		}
-		for hi > fpos[len(fpos)-1].end && cfg.ifsWhitespace(runes[hi-1]) {
-			hi--
+		return fields
+	}
+	for range n - 1 {
+		w, chars = word(chars)
+		fields = append(fields, text(w))
+	}
+	// Like Bash, the last field is the rest of the line without leading or
+	// trailing IFS whitespace, unless it holds a single word, in which
+	// case a delimiter following it is dropped as well.
+	chars = skipSpace(chars)
+	if w, rest := word(chars); len(rest) == 0 {
+		chars = w
+	} else {
+		for len(chars) > 0 && isSpace(chars[len(chars)-1]) {
+			chars = chars[:len(chars)-1]
 		}
-		fpos[0].start, fpos[0].end = lo, hi
-		fpos = fpos[:1]
-	case n != -1 && n < len(fpos):
-		// combine to max n fields
-		fpos[n-1].end = fpos[len(fpos)-1].end
-		fpos = fpos[:n]
 	}
-
-	fields := make([]string, len(fpos))
-	for i, p := range fpos {
-		fields[i] = string(runes[p.start:p.end])
-	}
-	return fields
+	return append(fields, text(chars))
 }

@@ -25,21 +25,19 @@ func Walk(node Node, f func(Node) bool) {
 		walkComments(node.Last, f)
 	case *Comment:
 	case *Stmt:
-		for _, c := range node.Comments {
+		for i, c := range node.Comments {
 			if !node.End().After(c.Pos()) {
-				defer Walk(&c, f)
+				defer walkComments(node.Comments[i:], f)
 				break
 			}
-			Walk(&c, f)
+			Walk(&node.Comments[i], f)
 		}
-		if node.Cmd != nil {
-			Walk(node.Cmd, f)
-		}
+		walkNilable(node.Cmd, f)
 		walkList(node.Redirs, f)
 	case *Assign:
 		walkNilable(node.Name, f)
-		walkNilable(node.Value, f)
 		walkNilable(node.Index, f)
+		walkNilable(node.Value, f)
 		walkNilable(node.Array, f)
 	case *Redirect:
 		walkNilable(node.N, f)
@@ -54,6 +52,9 @@ func Walk(node Node, f func(Node) bool) {
 	case *Block:
 		walkList(node.Stmts, f)
 		walkComments(node.Last, f)
+	case *TryClause:
+		Walk(node.Try, f)
+		Walk(node.Always, f)
 	case *IfClause:
 		walkList(node.Cond, f)
 		walkComments(node.CondLast, f)
@@ -70,8 +71,13 @@ func Walk(node Node, f func(Node) bool) {
 		Walk(node.Loop, f)
 		walkList(node.Do, f)
 		walkComments(node.DoLast, f)
+	case *RepeatClause:
+		Walk(node.Count, f)
+		walkList(node.Do, f)
+		walkComments(node.DoLast, f)
 	case *WordIter:
-		Walk(node.Name, f)
+		walkNilable(node.Name, f)
+		walkList(node.Names, f)
 		walkList(node.Items, f)
 	case *CStyleLoop:
 		walkNilable(node.Init, f)
@@ -84,12 +90,15 @@ func Walk(node Node, f func(Node) bool) {
 		walkNilable(node.Name, f)
 		walkList(node.Names, f)
 		Walk(node.Body, f)
+		walkList(node.Args, f)
 	case *Word:
 		walkList(node.Parts, f)
 	case *Lit:
 	case *SglQuoted:
 	case *DblQuoted:
 		walkList(node.Parts, f)
+	case *BraceExp:
+		walkList(node.Elems, f)
 	case *CmdSubst:
 		walkList(node.Stmts, f)
 		walkComments(node.Last, f)
@@ -98,6 +107,8 @@ func Walk(node Node, f func(Node) bool) {
 		walkNilable(node.Param, f)
 		walkNilable(node.NestedParam, f)
 		walkNilable(node.Index, f)
+		walkList(node.Subscripts, f)
+		walkList(node.Modifiers, f)
 		if node.Slice != nil {
 			walkNilable(node.Slice.Offset, f)
 			walkNilable(node.Slice.Length, f)
@@ -127,9 +138,10 @@ func Walk(node Node, f func(Node) bool) {
 		Walk(node.X, f)
 	case *FlagsArithm:
 		Walk(node.Flags, f)
-		if node.X != nil {
-			Walk(node.X, f)
-		}
+		walkNilable(node.X, f)
+	case *CallArithm:
+		Walk(node.Name, f)
+		walkList(node.Args, f)
 	case *ParenTest:
 		Walk(node.X, f)
 	case *CaseClause:
@@ -137,12 +149,12 @@ func Walk(node Node, f func(Node) bool) {
 		walkList(node.Items, f)
 		walkComments(node.Last, f)
 	case *CaseItem:
-		for _, c := range node.Comments {
+		for i, c := range node.Comments {
 			if c.Pos().After(node.Pos()) {
-				defer Walk(&c, f)
+				defer walkComments(node.Comments[i:], f)
 				break
 			}
-			Walk(&c, f)
+			Walk(&node.Comments[i], f)
 		}
 		walkList(node.Patterns, f)
 		walkList(node.Stmts, f)
@@ -150,17 +162,19 @@ func Walk(node Node, f func(Node) bool) {
 	case *TestClause:
 		Walk(node.X, f)
 	case *DeclClause:
+		walkList(node.Assigns, f)
+		Walk(node.Variant, f)
 		walkList(node.Args, f)
 	case *ArrayExpr:
 		walkList(node.Elems, f)
 		walkComments(node.Last, f)
 	case *ArrayElem:
-		for _, c := range node.Comments {
+		for i, c := range node.Comments {
 			if c.Pos().After(node.Pos()) {
-				defer Walk(&c, f)
+				defer walkComments(node.Comments[i:], f)
 				break
 			}
-			Walk(&c, f)
+			Walk(&node.Comments[i], f)
 		}
 		walkNilable(node.Index, f)
 		walkNilable(node.Value, f)
@@ -206,7 +220,7 @@ func Preorder(node Node) iter.Seq[Node] {
 
 type nilableNode interface {
 	Node
-	comparable // pointer nodes, which can be compared to nil
+	comparable // pointer or interface nodes, which can be compared to nil
 }
 
 func walkNilable[N nilableNode](node N, f func(Node) bool) {

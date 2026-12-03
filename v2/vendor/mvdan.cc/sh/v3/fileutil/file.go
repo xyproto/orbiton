@@ -1,6 +1,8 @@
 // Copyright (c) 2016, Daniel Martí <mvdan@mvdan.cc>
 // See LICENSE for licensing information
 
+// TODO(v4): rename the package; see doc/plan-v4.md.
+
 // Package fileutil allows inspecting shell files, such as detecting whether a
 // file may be shell or extracting its shebang.
 package fileutil
@@ -12,11 +14,13 @@ import (
 )
 
 var (
-	shebangRe = regexp.MustCompile(`^#![ \t]*/(usr/)?bin/(env[ \t]+)?(sh|dash|bash|mksh|bats|zsh)(\s|$)`)
-	extRe     = regexp.MustCompile(`\.(sh|bash|mksh|bats|zsh)$`)
+	shebangRe = regexp.MustCompile(`^#![ \t]*/(?:usr/)?bin/` +
+		`(?:env[ \t]+(?:(?:-S|--split-string=)[ \t]*(?:[A-Za-z_]\w*=\S*[ \t]+)*)?)?` +
+		`(sh|dash|bash|mksh|bats|zsh)(?:\s|$)`)
+	extRe = regexp.MustCompile(`\.(sh|bash|mksh|bats|zsh)$`)
 )
 
-// TODO: consider removing HasShebang in favor of Shebang in v4
+// TODO(v4): remove HasShebang in favor of Shebang.
 
 // HasShebang reports whether bs begins with a valid shell shebang.
 // It supports variations with /usr and env.
@@ -28,13 +32,13 @@ func HasShebang(bs []byte) bool {
 // and returns the shell that it points to.
 //
 // For instance, it returns "sh" for "#!/bin/sh",
-// and "bash" for "#!/usr/bin/env bash".
+// and "bash" for "#!/usr/bin/env bash" or "#!/usr/bin/env -S FOO=bar bash -e".
 func Shebang(bs []byte) string {
 	m := shebangRe.FindSubmatch(bs)
 	if m == nil {
 		return ""
 	}
-	return string(m[3])
+	return string(m[1])
 }
 
 // ScriptConfidence defines how likely a file is to be a shell script,

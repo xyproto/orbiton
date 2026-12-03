@@ -5,10 +5,13 @@ package expand
 
 import (
 	"cmp"
+	"maps"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+
+	"mvdan.cc/sh/v3/internal"
 )
 
 // Environ is the base interface for a shell's environment, allowing it to fetch
@@ -74,6 +77,8 @@ const (
 	// Associative describes associative array variables, such as `foo=([bar]=x [baz]=y)`.
 	Associative
 
+	// TODO(v4): remove once [WriteEnviron.Set] is split up.
+
 	// KeepValue is used by [WriteEnviron.Set] to signal that we are changing attributes
 	// about a variable, such as exporting it, without changing its value at all.
 	KeepValue
@@ -107,6 +112,8 @@ type Variable struct {
 	// indexed array is sparse, such as `a=([2]=x [5]=y)`. The indices
 	// must be unique, non-negative, sorted, and as many as the List
 	// elements. Nil means the array is dense: element i has index i.
+	//
+	// TODO(v4): use int64, like Bash does for array subscripts.
 	Indexes []int
 }
 
@@ -163,16 +170,7 @@ func (v Variable) String() string {
 // indexedVal returns the element of an indexed array at index i,
 // taking [Variable.Indexes] into account for sparse arrays.
 func (v Variable) indexedVal(i int) (string, bool) {
-	if v.Indexes != nil {
-		if pos, ok := slices.BinarySearch(v.Indexes, i); ok {
-			return v.List[pos], true
-		}
-		return "", false
-	}
-	if i < len(v.List) {
-		return v.List[i], true
-	}
-	return "", false
+	return internal.IndexedElem(v.List, v.Indexes, i)
 }
 
 // indexedKeys returns the index of each element of an indexed array as a
@@ -187,6 +185,23 @@ func (v Variable) indexedKeys() []string {
 		}
 	}
 	return keys
+}
+
+// assocKeys returns the keys of an associative array, sorted, so that
+// expansions like "${!a[@]}" and "${a[@]}" pair up.
+func (v Variable) assocKeys() []string {
+	return slices.Sorted(maps.Keys(v.Map))
+}
+
+// assocVals returns the values of an associative array, in the order of
+// [Variable.assocKeys].
+func (v Variable) assocVals() []string {
+	keys := v.assocKeys()
+	vals := make([]string, len(keys))
+	for i, key := range keys {
+		vals[i] = v.Map[key]
+	}
+	return vals
 }
 
 // maxNameRefDepth defines the maximum number of times to follow references when
@@ -229,6 +244,9 @@ func (f funcEnviron) Get(name string) Variable {
 
 func (f funcEnviron) Each(func(name string, vr Variable) bool) {}
 
+// TODO(v4): on Windows, be case sensitive, and only upper-case a fixed
+// list of names such as Path; see doc/plan-v4.md.
+
 // ListEnviron returns an [Environ] with the supplied variables, in the form
 // "key=value". All variables will be exported. The last value in pairs is used
 // if multiple values are present.
@@ -245,18 +263,9 @@ func listEnviron_(caseInsensitive bool, pairs ...string) Environ {
 	list := slices.Clone(pairs)
 	env := listEnviron{caseInsensitive: caseInsensitive}
 	slices.SortStableFunc(list, func(a, b string) int {
-		isep := strings.IndexByte(a, '=')
-		jsep := strings.IndexByte(b, '=')
-		if isep < 0 {
-			isep = 0
-		} else {
-			isep += 1
-		}
-		if jsep < 0 {
-			jsep = 0
-		} else {
-			jsep += 1
-		}
+		// Compare the names including the "=", or an empty name if missing.
+		isep := strings.IndexByte(a, '=') + 1
+		jsep := strings.IndexByte(b, '=') + 1
 		return env.compare(a[:isep], b[:jsep])
 	})
 

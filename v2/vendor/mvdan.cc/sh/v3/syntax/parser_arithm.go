@@ -1,8 +1,12 @@
 package syntax
 
+import "slices"
+
 // compact specifies whether we allow spaces between expressions.
 // This is true for let
 func (p *Parser) arithmExpr(compact bool) ArithmExpr {
+	p.enterNode()
+	defer p.leaveNode()
 	return p.arithmExprComma(compact)
 }
 
@@ -29,7 +33,9 @@ func (p *Parser) arithmExprAssign(compact bool) ArithmExpr {
 		pos := p.pos
 		tok := p.tok
 		p.nextArithOp(compact)
+		p.enterNode()
 		y := p.arithmExprAssign(compact)
+		p.leaveNode()
 		if y == nil {
 			p.followErrExp(pos, tok)
 		}
@@ -66,7 +72,9 @@ func (p *Parser) arithmExprTernary(compact bool) ArithmExpr {
 	}
 	colonPos := p.pos
 	p.nextArithOp(compact)
+	p.enterNode()
 	falseExpr := p.arithmExprTernary(compact)
+	p.leaveNode()
 	if falseExpr == nil {
 		p.followErrExp(colonPos, TernColon)
 	}
@@ -137,7 +145,9 @@ func (p *Parser) arithmExprPower(compact bool) ArithmExpr {
 	op := p.tok
 	pos := p.pos
 	p.nextArithOp(compact)
+	p.enterNode()
 	y := p.arithmExprPower(compact)
+	p.leaveNode()
 	if y == nil {
 		p.followErrExp(pos, op)
 	}
@@ -158,7 +168,10 @@ func (p *Parser) arithmExprUnary(compact bool) ArithmExpr {
 	case Not, BitNegation, Plus, Minus:
 		ue := &UnaryArithm{OpPos: p.pos, Op: UnAritOperator(p.tok)}
 		p.nextArithOp(compact)
-		if ue.X = p.arithmExprUnary(compact); ue.X == nil {
+		p.enterNode()
+		ue.X = p.arithmExprUnary(compact)
+		p.leaveNode()
+		if ue.X == nil {
 			p.followErrExp(ue.OpPos, ue.Op)
 		}
 		return ue
@@ -178,15 +191,12 @@ func (p *Parser) arithmExprValue(compact bool) ArithmExpr {
 		ue.X = p.arithmExprValue(compact)
 		return ue
 	case leftParen:
-		if p.quote == paramExpArithm && p.lang.in(LangZsh) {
-			x = p.zshSubFlags()
-			break
-		}
 		pe := &ParenArithm{Lparen: p.pos}
 		p.nextArithOp(compact)
 		pe.X = p.followArithm(leftParen, pe.Lparen)
 		pe.Rparen = p.matched(pe.Lparen, leftParen, rightParen)
 		if p.quote == paramExpArithm && p.tok == _LitWord {
+			// Zsh subscripts never get here, so this only reports the error.
 			p.checkLang(pe.Lparen, LangZsh, "subscript flags")
 		}
 		x = pe
@@ -196,6 +206,10 @@ func (p *Parser) arithmExprValue(compact bool) ArithmExpr {
 		p.curErr("ternary operator missing %#q before %#q", quest, colon)
 	case _LitWord:
 		l := p.getLit()
+		if p.tok == leftParen && !p.spaced && ValidName(l.Value) {
+			x = p.callArithm(l)
+			break
+		}
 		if p.tok != leftBrack {
 			x = p.wordOne(l)
 			break
@@ -241,6 +255,31 @@ func (p *Parser) arithmExprValue(compact bool) ArithmExpr {
 	return x
 }
 
+// callArithm parses a zsh math function call like atan(y, x),
+// whose arguments are separated by commas.
+func (p *Parser) callArithm(name *Lit) *CallArithm {
+	p.checkLang(p.pos, LangZsh, "math function calls")
+	ca := &CallArithm{Name: name, Lparen: p.pos}
+	p.enterNode()
+	p.nextArith(false)
+	sepTok, sepPos := leftParen, ca.Lparen
+	for p.tok != rightParen || len(ca.Args) > 0 {
+		arg := p.arithmExprAssign(false)
+		if arg == nil {
+			p.followErrExp(sepPos, sepTok)
+		}
+		ca.Args = append(ca.Args, arg)
+		if BinAritOperator(p.tok) != Comma {
+			break
+		}
+		sepTok, sepPos = p.tok, p.pos
+		p.nextArith(false)
+	}
+	p.leaveNode()
+	ca.Rparen = p.matched(ca.Lparen, leftParen, rightParen)
+	return ca
+}
+
 // nextArith consumes a token.
 // It returns true if compact and the token was followed by spaces
 func (p *Parser) nextArith(compact bool) bool {
@@ -264,23 +303,20 @@ func (p *Parser) nextArithOp(compact bool) {
 
 // arithmExprBinary is used for all left-associative binary operators
 func (p *Parser) arithmExprBinary(compact bool, nextOp func(bool) ArithmExpr, operators ...BinAritOperator) ArithmExpr {
+	openNodes := p.openNodes
 	value := nextOp(compact)
 	for {
-		var foundOp BinAritOperator
-		for _, op := range operators {
-			if p.tok == token(op) {
-				foundOp = op
-				break
-			}
-		}
-
-		if token(foundOp) == illegalTok || (compact && p.spaced) {
+		foundOp := BinAritOperator(p.tok)
+		if !slices.Contains(operators, foundOp) || (compact && p.spaced) {
+			p.openNodes = openNodes
 			return value
 		}
 
 		if value == nil {
 			p.curErr("%#q must follow an expression", p.tok)
 		}
+		// Each operator in a chain nests the syntax tree one level deeper.
+		p.enterNode()
 
 		pos := p.pos
 		p.nextArithOp(compact)

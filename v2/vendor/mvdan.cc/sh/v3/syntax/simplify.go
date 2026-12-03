@@ -17,7 +17,7 @@ import "strings"
 //	Merge negations with unary operators     [[ ! -n $var ]]
 //	Use single quotes to shorten literals    "\$foo"
 func Simplify(n Node) bool {
-	s := simplifier{keepParams: make(map[ArithmExpr]bool)}
+	s := simplifier{inIndex: make(map[ArithmExpr]bool)}
 	for node := range Preorder(n) {
 		s.visit(node)
 	}
@@ -27,23 +27,24 @@ func Simplify(n Node) bool {
 type simplifier struct {
 	modified bool
 
-	// keepParams holds arithmetic nodes within an array index;
-	// see [simplifier.markIndex].
-	keepParams map[ArithmExpr]bool
+	// inIndex holds arithmetic nodes within an array index
+	// or a math function call; see [simplifier.markIndex].
+	inIndex map[ArithmExpr]bool
 }
 
-// markIndex records an array index so that its parameters are not inlined,
-// as x[i] and x[$i] differ when x is an associative array.
+// markIndex records an array index so that its parentheses are not removed
+// and its parameters are not inlined, as x[i], x[(i)], and x[$i] differ
+// when x is an associative array.
 // Nested arithmetic expansions like x[$((i))] are left out,
 // as those are always arithmetic and never string keys.
 func (s *simplifier) markIndex(expr ArithmExpr) {
 	switch expr := expr.(type) {
 	case *BinaryArithm:
-		s.keepParams[expr] = true
+		s.inIndex[expr] = true
 		s.markIndex(expr.X)
 		s.markIndex(expr.Y)
 	case *ParenArithm:
-		s.keepParams[expr] = true
+		s.inIndex[expr] = true
 		s.markIndex(expr.X)
 	case *UnaryArithm:
 		// visit never inlines the parameters of a unary expression.
@@ -54,13 +55,20 @@ func (s *simplifier) markIndex(expr ArithmExpr) {
 func (s *simplifier) visit(node Node) {
 	switch node := node.(type) {
 	case *Assign:
-		node.Index = s.removeParensArithm(node.Index)
 		s.markIndex(node.Index)
 	case *ArrayElem:
 		s.markIndex(node.Index)
+	case *CallArithm:
+		// Zsh math functions declared with "functions -s -M"
+		// take their argument as a string.
+		for _, arg := range node.Args {
+			s.markIndex(arg)
+		}
 	case *ParamExp:
-		node.Index = s.removeParensArithm(node.Index)
 		s.markIndex(node.Index)
+		for _, sub := range node.Subscripts {
+			s.markIndex(sub)
+		}
 
 		if node.Slice == nil {
 			break
@@ -76,12 +84,12 @@ func (s *simplifier) visit(node Node) {
 		node.X = s.removeParensArithm(node.X)
 		node.X = s.inlineSimpleParams(node.X)
 	case *ParenArithm:
-		node.X = s.removeParensArithm(node.X)
-		if !s.keepParams[node] {
+		if !s.inIndex[node] {
+			node.X = s.removeParensArithm(node.X)
 			node.X = s.inlineSimpleParams(node.X)
 		}
 	case *BinaryArithm:
-		if !s.keepParams[node] {
+		if !s.inIndex[node] {
 			node.X = s.inlineSimpleParams(node.X)
 			node.Y = s.inlineSimpleParams(node.Y)
 		}

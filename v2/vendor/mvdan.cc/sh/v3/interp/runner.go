@@ -12,15 +12,15 @@ import (
 	"io"
 	"io/fs"
 	"iter"
+	"maps"
 	"math"
-	mathrand "math/rand/v2"
 	"os"
-	"path/filepath"
-	"runtime"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mvdan.cc/sh/v3/expand"
@@ -38,15 +38,52 @@ const (
 	// shellReplyVar, or REPLY, is a special variable in Bash that is used to store the result of
 	// the select command or of the read command, when no variable name is specified
 	shellReplyVar = "REPLY"
-
-	fifoNamePrefix = "sh-interp-"
 )
+
+// cmdSubstWriter collects the output of a command substitution, which may
+// be written concurrently or after it is done, such as by background jobs.
+// Once a write fails, such as over the limits in [expand], every runner
+// within it stops; see [Runner.stop].
+type cmdSubstWriter struct {
+	parent *cmdSubstWriter // the enclosing command substitution, if any
+	failed atomic.Bool
+
+	mu sync.Mutex
+	w  io.Writer // [io.Discard] once the substitution is done
+}
+
+func (cw *cmdSubstWriter) Write(p []byte) (int, error) {
+	return cw.write(func(w io.Writer) (int, error) { return w.Write(p) })
+}
+
+// WriteString avoids copying s, as builtins like echo write strings.
+func (cw *cmdSubstWriter) WriteString(s string) (int, error) {
+	return cw.write(func(w io.Writer) (int, error) { return io.WriteString(w, s) })
+}
+
+func (cw *cmdSubstWriter) write(fn func(io.Writer) (int, error)) (int, error) {
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
+	n, err := fn(cw.w)
+	if err != nil {
+		cw.failed.Store(true)
+	}
+	return n, err
+}
 
 func (r *Runner) fillExpandConfig(ctx context.Context) {
 	r.ectx = ctx
 	r.ecfg = &expand.Config{
 		Env: expandEnv{r},
 		CmdSubst: func(w io.Writer, cs *syntax.CmdSubst) error {
+			r.reportBgStart(0) // runs arbitrary shell code
+			if nw, ok := w.(internal.NestingWriter); ok {
+				// The expansion's nesting is on the Go stack too,
+				// including for the expansion of a $(<file) path.
+				nesting := nw.Nesting()
+				r.stmtDepth += nesting
+				defer func() { r.stmtDepth -= nesting }()
+			}
 			switch len(cs.Stmts) {
 			case 0: // nothing to do
 				return nil
@@ -65,9 +102,13 @@ func (r *Runner) fillExpandConfig(ctx context.Context) {
 				return err
 			}
 			r2 := r.subshell(false)
-			r2.stdout = w
+			cw := &cmdSubstWriter{parent: r.cmdSubst, w: w}
+			r2.stdout, r2.cmdSubst = cw, cw
 			r2.stmts(ctx, cs.Stmts)
-			r2.exit.exiting = false // subshells don't exit the parent shell
+			r2.exitSubshell()
+			cw.mu.Lock()
+			cw.w = io.Discard // w may be reused once we return
+			cw.mu.Unlock()
 			r.lastExpandExit = r2.exit
 			if r2.exit.fatalExit {
 				return r2.exit.err // surface fatal errors immediately
@@ -78,82 +119,72 @@ func (r *Runner) fillExpandConfig(ctx context.Context) {
 			if ps.Op == syntax.CmdInTemp { // zsh's =(...)
 				return "", fmt.Errorf("unsupported")
 			}
-			if runtime.GOOS == "windows" {
-				return "", fmt.Errorf("TODO: support process substitution on Windows")
-			}
 			if len(ps.Stmts) == 0 { // nothing to do
 				return os.DevNull, nil
 			}
 
-			// We can't atomically create a random unused temporary FIFO.
-			// Similar to [os.CreateTemp],
-			// keep trying new random paths until one does not exist.
-			// We use a uint64 because a uint32 easily runs into retries.
-			var path string
-			try := 0
-			for {
-				path = filepath.Join(r.tempDir, fifoNamePrefix+strconv.FormatUint(mathrand.Uint64(), 16))
-				err := mkfifo(path, 0o666)
-				if err == nil {
-					break
-				}
-				if !os.IsExist(err) {
-					return "", fmt.Errorf("cannot create fifo: %v", err)
-				}
-				if try++; try > 100 {
-					return "", fmt.Errorf("giving up at creating fifo: %v", err)
-				}
+			psf, err := r.procSubstHandler(r.handlerCtx(ctx, handlerKindProcSubst, ps.OpPos), ps.Op)
+			if err != nil {
+				return "", err
 			}
+			r.procSubsts.add(psf)
 
-			r2 := r.subshell(true)
+			r2 := r.bgSubshell()
+			// Nothing may ever open the process substitution,
+			// so it is only waited on while it may still be used.
+			openCtx, cancel := context.WithCancel(ctx)
+			r.hold(cancelCloser(cancel), nil)
 			stdout := r.origStdout
 			// TODO: note that `man bash` mentions that `wait` only waits for the last
 			// process substitution as long as it is $!; the logic here would mean we wait for all of them.
-			bg := bgProc{
-				done: make(chan struct{}),
-				exit: new(exitStatus),
-			}
+			bg := r.newBgProc()
+			bg.procSubst = true
 			r.bgProcs = append(r.bgProcs, bg)
-			go func() {
+			r.bgJobs.Go(func() {
 				defer func() {
 					*bg.exit = r2.exit
 					close(bg.done)
 				}()
+				defer r2.releaseHolds(0)
+				defer func() {
+					r.procSubsts.remove(psf)
+					if psf.Cleanup == nil {
+						return
+					}
+					if err := psf.Cleanup(); err != nil {
+						r.errf("cleaning up process substitution: %v\n", err)
+					}
+				}()
+				f, err := psf.OpenSubshell(openCtx)
+				if err != nil {
+					r.errf("cannot open process substitution: %v\n", err)
+					return
+				}
+				defer func() {
+					if err := f.Close(); err != nil {
+						r.errf("closing process substitution: %v\n", err)
+					}
+				}()
 				switch ps.Op {
 				case syntax.CmdIn:
-					f, err := os.OpenFile(path, os.O_WRONLY, 0)
-					if err != nil {
-						r.errf("cannot open fifo for stdout: %v\n", err)
-						return
-					}
 					r2.stdout = f
-					defer func() {
-						if err := f.Close(); err != nil {
-							r.errf("closing stdout fifo: %v\n", err)
-						}
-						os.Remove(path)
-					}()
 				case syntax.CmdOut:
-					f, err := os.OpenFile(path, os.O_RDONLY, 0)
+					stdin, err := newStdinFile(f)
 					if err != nil {
-						r.errf("cannot open fifo for stdin: %v\n", err)
+						r.errf("cannot use process substitution as stdin: %v\n", err)
 						return
 					}
-					r2.stdin = f
+					r2.stdin = stdin
 					r2.stdout = stdout
-
-					defer func() {
-						f.Close()
-						os.Remove(path)
-					}()
 				default:
 					// Should only happen if we forgot a case above.
 					panic(fmt.Sprintf("unexpected process substitution operator: %q", ps.Op))
 				}
+				r2.dropUnusedHolds(len(r2.holds))
 				r2.stmts(ctx, ps.Stmts)
-				r2.exit.exiting = false // subshells don't exit the parent shell
-			}()
-			return path, nil
+				r2.exitSubshell()
+			})
+			return psf.Path, nil
 		},
 	}
 	r.updateExpandOpts()
@@ -195,26 +226,47 @@ func (r *Runner) expandErr(err error) {
 	if err == nil {
 		return
 	}
-	errMsg := err.Error()
-	fmt.Fprintln(r.stderr, errMsg)
+	fmt.Fprintln(r.stderr, err)
 	_, unsetParam := errors.AsType[expand.UnsetParameterError](err)
+	_, fatal := errors.AsType[internal.FatalError](err)
 	switch {
-	case unsetParam, errMsg == "invalid indirect expansion":
-		// TODO: These errors are treated as fatal by bash.
-		// Make the error type reflect that.
+	case unsetParam:
+		// Like in Bash, ${x?} and nounset exit a non-interactive shell.
 		r.exit.code = 1
 		r.exit.exiting = true
-	case errors.Is(err, errReadOnly):
-		// Like in bash, assigning to a read-only variable fails
-		// the command at hand without exiting the shell.
-		r.exit.code = 1
+	case fatal, errors.Is(err, errReadOnly):
+		// Others abandon the current commands, including an expansion
+		// which assigns to a read-only variable, like ${i=3} or $((i=3)).
+		r.exit.discard()
 	}
 }
 
-func (r *Runner) arithm(expr syntax.ArithmExpr) int {
+// arithm evaluates an arithmetic expression, reporting any error, which is
+// returned too.
+func (r *Runner) arithm(expr syntax.ArithmExpr) (int, error) {
 	n, err := expand.Arithm(r.ecfg, expr)
+	_, expandErr := errors.AsType[internal.ArithmExpandError](err)
+	_, fatal := errors.AsType[internal.FatalError](err)
+	if expandErr || fatal {
+		// Expanding a word like ${x:?msg} fails like in any expansion,
+		// as does an error in a subscript like a[1/0].
+		r.expandErr(err)
+	} else if err != nil {
+		// Unlike an expansion, the arithmetic command ((i=3)) and let
+		// fail without exiting the shell when evaluating the expression.
+		r.errf("%v\n", err)
+		r.exit.code = 1
+	}
+	return n, err
+}
+
+// subscript evaluates the subscript of an indexed array element, like i+1
+// in a[i+1]=x. Like in Bash, an error doing so abandons the current commands.
+func (r *Runner) subscript(expr syntax.ArithmExpr) (int, error) {
+	n, err := expand.Arithm(r.ecfg, expr)
+	err = internal.Fatal(err)
 	r.expandErr(err)
-	return n
+	return n, err
 }
 
 func (r *Runner) fields(words ...*syntax.Word) []string {
@@ -225,6 +277,12 @@ func (r *Runner) fields(words ...*syntax.Word) []string {
 
 func (r *Runner) literal(word *syntax.Word) string {
 	str, err := expand.Literal(r.ecfg, word)
+	r.expandErr(err)
+	return str
+}
+
+func (r *Runner) assignWord(word *syntax.Word) string {
+	str, err := expand.AssignValue(r.ecfg, word)
 	r.expandErr(err)
 	return str
 }
@@ -253,12 +311,14 @@ func (e expandEnv) Get(name string) expand.Variable {
 }
 
 func (e expandEnv) Set(name string, vr expand.Variable) error {
-	return e.r.setVarErr(name, vr)
+	return e.r.setVarIn(name, vr, declPlain)
 }
 
 func (e expandEnv) Each(fn func(name string, vr expand.Variable) bool) {
 	e.r.writeEnv.Each(fn)
 }
+
+var _ expand.WriteEnviron = (*overlayEnviron)(nil)
 
 var todoPos syntax.Pos // for handlerCtx callers where we don't yet have a position
 
@@ -291,10 +351,21 @@ func (r *Runner) errf(format string, a ...any) {
 	fmt.Fprintf(r.stderr, format, a...)
 }
 
+// unsupported reports syntax which only other language variants support.
+func (r *Runner) unsupported() {
+	r.errf("unsupported\n")
+	r.exit.code = 1
+}
+
 func (r *Runner) stop(ctx context.Context) bool {
 	// Some traps trigger on exit, so we do want those to run.
-	if !r.handlingTrap && (r.exit.returning || r.exit.exiting) {
+	if r.exit.discarding || !r.handlingTrap && (r.exit.returning || r.exit.exiting) {
 		return true
+	}
+	for cw := r.cmdSubst; cw != nil; cw = cw.parent {
+		if cw.failed.Load() {
+			return true
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		r.exit.fatal(err)
@@ -306,38 +377,209 @@ func (r *Runner) stop(ctx context.Context) bool {
 	return false
 }
 
+// maxStmtDepth is the maximum number of nested statements.
+// Each nested call counted by [maxCallDepth] may itself nest many statements,
+// such as a recursive function with a deeply nested body.
+const maxStmtDepth = 10_000
+
 func (r *Runner) stmt(ctx context.Context, st *syntax.Stmt) {
 	if r.stop(ctx) {
 		return
 	}
+	if r.stmtDepth >= maxStmtDepth {
+		r.exit.fatal(fmt.Errorf("statement nesting is deeper than %d levels", maxStmtDepth))
+		return
+	}
+	r.stmtDepth++
+	defer func() { r.stmtDepth-- }()
 	r.exit = exitStatus{}
-	if st.Background || st.Disown {
-		r2 := r.subshell(true)
+	if st.Disown || st.Coprocess { // zsh's &| or &!, or mksh's |&
+		r.unsupported()
+	} else if st.Background {
+		r2 := r.bgSubshell()
+		r2.bgJobs = new(sync.WaitGroup)
 		st2 := *st
 		st2.Background = false
-		st2.Disown = false
-		bg := bgProc{
-			done: make(chan struct{}),
-			exit: new(exitStatus),
+		r2.bgDropHolds = true
+		bg := r.newBgProc()
+		parent, stopAfter := ctx, func() bool { return false }
+		if r.jobsCtx != nil {
+			// The job outlives the statement, keeping only its values.
+			parent = context.WithoutCancel(ctx)
+		}
+		bgCtx, cancel := context.WithCancelCause(parent)
+		if r.jobsCtx != nil {
+			// Like the SIGHUP which Bash sends its jobs when its terminal hangs up.
+			stopAfter = context.AfterFunc(r.jobsCtx, func() { cancel(killSignal(1)) })
+			r2.jobsCtx = nil // nested jobs follow the job which started them
+		}
+		bg.stmt, bg.cancel = &st2, cancel
+		bg.num = 1
+		for _, prev := range slices.Backward(r.bgProcs) {
+			if !prev.procSubst {
+				bg.num = prev.num + 1
+				break
+			}
+		}
+		// A plain command call may amount to starting exactly one external
+		// program, in which case $! expands to its real PID like in other
+		// shells, which fork background statements as child processes.
+		// Only the default exec handler reports a started program; custom
+		// call or exec handlers may run commands in arbitrary ways.
+		if ce, ok := st.Cmd.(*syntax.CallExpr); ok && len(ce.Args) > 0 &&
+			r.execHandlerIsDefault && r.callHandler == nil {
+			bg.started = make(chan int, 1)
+			r2.bgStarted = bg.started
 		}
 		r.bgProcs = append(r.bgProcs, bg)
-		go func() {
-			r2.Run(ctx, &st2)
-			r2.exit.exiting = false // subshells don't exit the parent shell
+		r.bgJobs.Go(func() {
+			r2.Run(bgCtx, &st2)
+			r2.reportBgStart(0) // in case we didn't get to start a program
+			r2.exitSubshell()
+			r2.releaseHolds(0)
+			if sig, ok := context.Cause(bgCtx).(killSignal); ok {
+				r2.exit = exitStatus{code: 128 + uint8(sig)} // like Bash
+			}
 			*bg.exit = r2.exit
 			close(bg.done)
-		}()
+			// The jobs started within this one, including those of its
+			// subshells, follow its context; release it once they are done.
+			// As each of them waits in turn, this covers all descendants.
+			r2.bgJobs.Wait()
+			stopAfter()
+			cancel(nil)
+		})
 	} else {
 		r.stmtSync(ctx, st)
 	}
 	r.lastExit = r.exit
 }
 
+// stmtHold is a file opened by a redirection, or a process substitution which
+// may still be opened, shared by its statement, by exec, and by background
+// subshells. The last user to release it closes it.
+type stmtHold struct {
+	users  atomic.Int32
+	closer io.Closer
+
+	// file is the stdin, stdout, or stderr value which uses the hold,
+	// or nil to always keep it, as process substitutions are opened by path.
+	file any
+}
+
+func (h *stmtHold) acquire() { h.users.Add(1) }
+
+func (h *stmtHold) release() {
+	if h.users.Add(-1) == 0 {
+		h.closer.Close()
+	}
+}
+
+// cancelCloser lets a process substitution be held like a file.
+type cancelCloser context.CancelFunc
+
+func (c cancelCloser) Close() error { c(); return nil }
+
+// hold records a new hold for the current statement.
+func (r *Runner) hold(closer io.Closer, file any) *stmtHold {
+	h := &stmtHold{closer: closer, file: file}
+	h.acquire()
+	r.holds = append(r.holds, h)
+	return h
+}
+
+// releaseHolds releases the holds recorded since there were n of them,
+// as their statement is done.
+func (r *Runner) releaseHolds(n int) {
+	for _, h := range r.holds[n:] {
+		h.release()
+	}
+	r.holds = slices.Delete(r.holds, n, len(r.holds))
+}
+
+// inheritedHolds returns the holds a subshell inherits, including exec's.
+func (r *Runner) inheritedHolds() []*stmtHold {
+	if len(r.keptFiles) == 0 {
+		return slices.Clip(r.holds)
+	}
+	return slices.Concat(r.holds, r.keptFiles)
+}
+
+// bgSubshell creates a background subshell which holds what it inherits
+// until it calls [Runner.releaseHolds] with zero.
+func (r *Runner) bgSubshell() *Runner {
+	r2 := r.subshell(true)
+	// Its own list, as the parent releases its holds while the subshell runs.
+	r2.holds = slices.Clone(r2.holds)
+	for _, h := range r2.holds {
+		h.acquire()
+	}
+	return r2
+}
+
+// dropUnusedHolds releases the holds before index n which a background
+// subshell does not use as stdin, stdout, or stderr, so that e.g. a FIFO's
+// reader can see EOF, and returns how many are left.
+func (r *Runner) dropUnusedHolds(n int) int {
+	kept := r.holds[:0]
+	for _, h := range r.holds[:n] {
+		switch {
+		case h.file == nil,
+			!reflect.ValueOf(h.file).Comparable(), // comparing it could panic
+			h.file == any(r.stdin), h.file == any(r.stdout), h.file == any(r.stderr):
+			kept = append(kept, h)
+		default:
+			h.release()
+		}
+	}
+	r.holds = slices.Delete(r.holds, len(kept), n)
+	return len(kept)
+}
+
+// execStarted closes [Runner.execHolds] once a program inherits them,
+// like a forking shell, so that e.g. a pipe's reader sees EOF in time.
+func (r *Runner) execStarted() {
+	// A middleware may use the files after calling the next handler.
+	if r.execHandlerIsDefault {
+		for _, h := range r.execHolds {
+			// Unless shared, e.g. with a process substitution.
+			// Closing an [os.File] again on release is a no-op.
+			if h.users.Load() == 1 {
+				h.closer.Close()
+			}
+		}
+	}
+	r.execHolds = nil
+}
+
+// reportBgStart is called by a background subshell once we first know whether
+// its statement amounts to starting exactly one external program, with its
+// process ID, or with zero when that is not the case. No-op for any other
+// runner, or when called again. See [Runner.bgStarted].
+//
+// The parent shell blocks on this report when expanding $!, and we must never
+// delay it noticeably nor deadlock with it, so a zero report must happen
+// before any operation which could block indefinitely or run arbitrary user
+// code, as the call sites explain: expanding a command substitution, calling
+// a custom handler, or opening a redirection file, given that e.g. a FIFO
+// opened for writing blocks until a reader opens the other end.
+func (r *Runner) reportBgStart(pid int) {
+	if r.bgStarted != nil {
+		r.bgStarted <- pid
+		r.bgStarted = nil
+	}
+}
+
 func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 	oldIn, oldOut, oldErr := r.stdin, r.stdout, r.stderr
-	var closers []io.Closer
+	n := len(r.holds)
+	defer func() { r.releaseHolds(n) }()
+	var files []*stmtHold // excluding process substitutions, for exec
+	if len(st.Redirs) > 0 {
+		r.reportBgStart(0) // opening a file may block
+	}
 	for _, rd := range st.Redirs {
-		cls, err := r.redir(ctx, rd)
+		h, err := r.redir(ctx, rd)
 		if err != nil {
 			if !r.exit.fatalExit {
 				// A fatal error from a handler is reported by [Runner.Run].
@@ -346,12 +588,26 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 			r.exit.code = 1
 			break
 		}
-		if cls != nil {
-			closers = append(closers, cls)
+		if h != nil {
+			files = append(files, h)
 		}
 	}
+	if r.bgDropHolds {
+		// The job's own redirections may replace what it inherited.
+		r.bgDropHolds = false
+		n = r.dropUnusedHolds(n)
+	}
 	if r.exit.ok() && st.Cmd != nil {
+		if _, ok := st.Cmd.(*syntax.CallExpr); ok {
+			for _, h := range files {
+				// Rather than copied by goroutines while the program runs.
+				if f, ok := h.closer.(*os.File); ok && h.file == any(f) {
+					r.execHolds = append(r.execHolds, h)
+				}
+			}
+		}
 		r.cmd(ctx, st.Cmd)
+		r.execHolds = nil
 	}
 	if st.Negated {
 		if r.exit.ok() {
@@ -360,6 +616,8 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 			r.exit.clear()
 		}
 	} else if b, ok := st.Cmd.(*syntax.BinaryCmd); ok && (b.Op == syntax.AndStmt || b.Op == syntax.OrStmt) {
+	} else if r.exit.discarding {
+		// Abandoning the current commands skips the ERR trap.
 	} else if !r.exit.ok() && !r.noErrExit {
 		r.trapCallback(ctx, r.callbackErr, "error")
 		// If the "errexit" option is set and a command failed, exit the shell. Exceptions:
@@ -373,14 +631,32 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 	}
 	if r.keepRedirs {
 		// The exec builtin made this statement's redirections apply to the
-		// shell itself, so don't undo them and keep their files open.
+		// shell itself, so don't undo them, and give it a hold on their files.
 		r.keepRedirs = false
+		for _, h := range files {
+			h.acquire()
+		}
+		r.keptFiles = append(r.keptFiles, files...)
 	} else if len(st.Redirs) > 0 {
 		r.stdin, r.stdout, r.stderr = oldIn, oldOut, oldErr
-		for _, cls := range closers {
-			cls.Close()
-		}
 	}
+}
+
+// exitSubshell cleans up once a subshell is done, without exiting its parent.
+func (r *Runner) exitSubshell() {
+	r.exit.exiting = false
+	r.exit.discarding = false
+	r.exit.returning = false // a return only exits the subshell
+	r.closeKeptFiles()
+}
+
+// closeKeptFiles closes the files kept open by "exec", as the shell exits.
+// A background subshell which inherited one keeps it open until it is done.
+func (r *Runner) closeKeptFiles() {
+	for _, h := range r.keptFiles {
+		h.release()
+	}
+	r.keptFiles = nil
 }
 
 func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
@@ -397,7 +673,7 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 	case *syntax.Subshell:
 		r2 := r.subshell(false)
 		r2.stmts(ctx, cm.Stmts)
-		r2.exit.exiting = false // subshells don't exit the parent shell
+		r2.exitSubshell()
 		r.exit = r2.exit
 	case *syntax.CallExpr:
 		// Build new slices, to not modify the caller's AST
@@ -422,16 +698,17 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 		if len(fields) == 0 {
 			for _, as := range cm.Assigns {
 				name := as.Name.Value
-
 				prev := r.lookupVar(name)
-				// Here we have a naked "foo=bar", so if we inherited a local var from a parent
-				// function we want to signal that we are modifying the parent var rather than
-				// creating a new local var via "local foo=bar".
-				// TODO: there is likely a better way to do this.
-				prev.Local = false
-
-				name, vr := r.assignVal(name, prev, as, "")
-				r.setVarWithIndex(prev, name, as.Index, vr)
+				name, vr, err := r.assignVal(name, prev, as, "")
+				if err == nil {
+					err = r.setVar(name, vr)
+				}
+				if err != nil {
+					// Like Bash, an assignment error such as writing to a
+					// read-only variable abandons the current commands.
+					r.exit.discard()
+					break
+				}
 
 				if !tracingEnabled {
 					continue
@@ -439,9 +716,9 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 
 				// Strangely enough, it seems like Bash prints original
 				// source for arrays, but the expanded value otherwise.
-				// Note that, unlike bash, we print neither the subscript
-				// in `x[i]=y` nor just the appended value in `x+=y`.
-				if as.Array != nil {
+				// We do the same for element assignments like `x[i]=y`,
+				// and unlike bash, we print the entire value in `x+=y`.
+				if as.Array != nil || as.Index != nil {
 					trace.expr(as)
 				} else if as.Value != nil {
 					trace.stringf("%s=%s", name, quoteBash(vr.String()))
@@ -457,36 +734,16 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			break
 		}
 
-		type restoreVar struct {
-			name string
-			vr   expand.Variable
-		}
-		var restores []restoreVar
-
-		for _, as := range cm.Assigns {
-			name := as.Name.Value
-			prev := r.lookupVar(name)
-			// Resolve any nameref so we can restore the original final value later on.
-			if n, v := prev.Resolve(r.writeEnv); n != "" {
-				name, prev = n, v
-			}
-
-			name, vr := r.assignVal(name, prev, as, "")
-			// Inline command vars are always exported.
-			vr.Exported = true
-
-			restores = append(restores, restoreVar{name, prev})
-
-			r.setVar(name, vr)
+		origEnv := r.writeEnv
+		if len(cm.Assigns) > 0 {
+			r.writeEnv = r.prefixAssigns(cm.Assigns)
 		}
 
-		trace.call(fields[0], fields[1:]...)
+		trace.call(fields)
 		trace.newLineFlush()
 
 		r.call(ctx, cm.Args[0].Pos(), fields)
-		for _, restore := range restores {
-			r.setVar(restore.name, restore.vr)
-		}
+		r.writeEnv = origEnv
 	case *syntax.BinaryCmd:
 		switch cm.Op {
 		case syntax.AndStmt, syntax.OrStmt:
@@ -504,24 +761,51 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 				return
 			}
 			r2 := r.subshell(true)
+			r2.inLoop = r.inLoop && pipeElemInLoop(cm.X)
 			r2.stdout = pw
 			if cm.Op == syntax.PipeAll {
 				r2.stderr = pw
 			} else {
 				r2.stderr = r.stderr
 			}
-			oldIn := r.stdin
-			r.stdin = pr
+			handed := r.execHolds // when running a pipeline element
+			r.execHolds = nil
+			if handed != nil && r2.stderr == r.stdout {
+				handed = nil // the handed pipe end is used by both elements
+			}
 			var wg sync.WaitGroup
 			wg.Go(func() {
-				r2.stmt(ctx, cm.X)
-				r2.exit.exiting = false // subshells don't exit the parent shell
-				pw.Close()
+				r2.pipeElem(ctx, cm.X, pw, nil)
+				r2.exitSubshell()
 			})
-			r.stmt(ctx, cm.Y)
-			pr.Close()
+			if r.opts[optLastPipe] {
+				// Like Bash, the shell holds its stdin while the command runs.
+				oldIn := r.stdin
+				r.stdin = pr
+				r.stmt(ctx, cm.Y)
+				r.stdin = oldIn
+				pr.Close()
+			} else {
+				// Like Bash, the last command runs in a subshell too,
+				// so `cmd | read x` does not set x in the current shell.
+				r3 := r.subshell(false)
+				r3.inLoop = r.inLoop && pipeElemInLoop(cm.Y)
+				r3.stdin = pr
+				r3.pipeElem(ctx, cm.Y, pr, handed)
+				r3.exitSubshell()
+				r.exit = r3.exit
+				// Its background jobs are not the parent shell's,
+				// but keep waiting on any process substitutions it started.
+				// Forget those which finished, to not grow without bound.
+				r.pipeProcSubsts = slices.DeleteFunc(r.pipeProcSubsts, isDone)
+				for _, bg := range r3.bgProcs {
+					if bg.procSubst {
+						r.pipeProcSubsts = append(r.pipeProcSubsts, bg.done)
+					}
+				}
+				r.pipeProcSubsts = append(r.pipeProcSubsts, r3.pipeProcSubsts...)
+			}
 			wg.Wait()
-			r.stdin = oldIn
 			if r.opts[optPipeFail] && !r2.exit.ok() && r.exit.ok() {
 				r.exit = r2.exit
 			}
@@ -530,25 +814,37 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			}
 		}
 	case *syntax.IfClause:
-		oldNoErrExit := r.noErrExit
-		r.noErrExit = true
-		r.stmts(ctx, cm.Cond)
-		r.noErrExit = oldNoErrExit
-
-		if r.exit.ok() {
-			r.stmts(ctx, cm.Then)
-			break
-		}
-		r.exit.clear()
-		if cm.Else != nil {
-			r.cmd(ctx, cm.Else)
-		}
-	case *syntax.WhileClause:
-		for !r.stop(ctx) {
+		// Iterate over the elif and else clauses rather than recursing,
+		// as a long chain of them could otherwise overflow the stack.
+		for {
 			oldNoErrExit := r.noErrExit
 			r.noErrExit = true
 			r.stmts(ctx, cm.Cond)
 			r.noErrExit = oldNoErrExit
+
+			if r.exit.ok() {
+				r.stmts(ctx, cm.Then)
+				break
+			}
+			r.exit.clear()
+			if cm = cm.Else; cm == nil || r.stop(ctx) {
+				break
+			}
+		}
+	case *syntax.WhileClause:
+		if cm.Braces || cm.Short { // zsh's alternate forms
+			r.unsupported()
+			break
+		}
+		for !r.stop(ctx) {
+			oldNoErrExit := r.noErrExit
+			r.noErrExit = true
+			// Like in Bash, the condition is part of the loop.
+			broken := r.loopStmtsBroken(ctx, cm.Cond)
+			r.noErrExit = oldNoErrExit
+			if broken {
+				break
+			}
 
 			stop := r.exit.ok() == cm.Until
 			r.exit.clear()
@@ -557,8 +853,16 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			}
 		}
 	case *syntax.ForClause:
+		if cm.Foreach || cm.Short { // zsh's alternate forms
+			r.unsupported()
+			break
+		}
 		switch y := cm.Loop.(type) {
 		case *syntax.WordIter:
+			if y.Name == nil || y.Lparen.IsValid() { // e.g. zsh's multi-name for loops, or for i (words)
+				r.unsupported()
+				break
+			}
 			name := y.Name.Value
 			items := r.Params // for i; do ...
 
@@ -580,7 +884,7 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 					}
 					r.errf("%s", ps3)
 
-					line, err := r.readLine(ctx, true)
+					line, err := r.readLine(ctx, true, '\n', -1)
 					if err != nil {
 						r.errf("\n")
 						r.exit.code = 1
@@ -594,10 +898,13 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 					reply := string(line)
 					r.setVarString(shellReplyVar, reply)
 
+					value := ""
 					if c, _ := strconv.Atoi(reply); c > 0 && c <= len(items) {
-						r.setVarString(name, items[c-1])
-					} else {
-						r.setVarString(name, "")
+						value = items[c-1]
+					}
+					if r.setVarString(name, value) != nil {
+						r.exit.code = 1
+						break
 					}
 
 					// execute commands until break or return is encountered
@@ -609,7 +916,17 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			}
 
 			for _, field := range items {
-				r.setVarString(name, field)
+				var err error
+				if vr := r.lookupVar(name); vr.Kind != expand.NameRef {
+					err = r.setVar(name, expand.Variable{Set: true, Exported: vr.Exported, Kind: expand.String, Str: field})
+				} else {
+					// Like Bash, a nameref refers to each word in turn.
+					err = r.setNameRef(name, vr, field, false)
+				}
+				if err != nil {
+					r.exit.code = 1
+					break
+				}
 				trace.stringf("for %s in", y.Name.Value)
 				if inToken {
 					for _, item := range y.Items {
@@ -628,7 +945,12 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			if y.Init != nil {
 				r.arithm(y.Init)
 			}
-			for y.Cond == nil || r.arithm(y.Cond) != 0 {
+			for {
+				if y.Cond != nil {
+					if n, _ := r.arithm(y.Cond); n == 0 {
+						break
+					}
+				}
 				if !r.exit.ok() || r.loopStmtsBroken(ctx, cm.Do) {
 					break
 				}
@@ -637,15 +959,21 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 				}
 			}
 		}
+	case *syntax.RepeatClause: // only with zsh
+		r.unsupported()
 	case *syntax.FuncDecl:
 		if cm.Name == nil { // e.g. zsh's anonymous or multi-name functions
-			r.errf("unsupported\n")
-			r.exit.code = 1
+			r.unsupported()
 			break
 		}
 		r.setFunc(cm.Name.Value, cm.Body)
 	case *syntax.ArithmCmd:
-		r.exit.oneIf(r.arithm(cm.X) == 0)
+		if cm.Unsigned { // mksh's ((# expr))
+			r.unsupported()
+			break
+		}
+		n, _ := r.arithm(cm.X)
+		r.exit.oneIf(n == 0)
 	case *syntax.LetClause:
 		if tracingEnabled {
 			trace.string("let")
@@ -656,10 +984,19 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 		}
 		var val int
 		for _, expr := range cm.Exprs {
-			val = r.arithm(expr)
+			var err error
+			if val, err = r.arithm(expr); err != nil {
+				break // like Bash, stop at the first error
+			}
 		}
 		r.exit.oneIf(val == 0)
 	case *syntax.CaseClause:
+		if slices.ContainsFunc(cm.Items, func(ci *syntax.CaseItem) bool {
+			return ci.Op == syntax.ResumeKorn // mksh's and zsh's ;|
+		}) {
+			r.unsupported()
+			break
+		}
 		trace.string("case ")
 		trace.expr(cm.Word)
 		trace.string(" in")
@@ -676,7 +1013,7 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			switch ci.Op {
 			case syntax.Fallthrough: // ";&" runs the next item unconditionally
 				runNext = true
-			case syntax.Resume, syntax.ResumeKorn: // ";;&" and ";|" resume matching
+			case syntax.Resume: // ";;&" resumes matching
 				runNext = false
 			default: // ";;" or the last item stop
 				return
@@ -688,22 +1025,32 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			r.exit.code = 1
 		}
 	case *syntax.DeclClause:
-		local, global := false, false
+		// Like Bash, the arguments are expanded and assigned outside of
+		// the temporary environment, which only provides the values of
+		// the variables it holds.
+		var temp *overlayEnviron
+		if len(cm.Assigns) > 0 {
+			temp = r.prefixAssigns(cm.Assigns)
+		}
+		scope := declPlain
+		named := false
 		var modes []string
 		valType := ""
 		declQuery := "" // "-f" or "-p" for query mode
 		switch cm.Variant.Value {
-		case "declare":
+		case "declare", "typeset":
 			// When used in a function, "declare" acts as "local"
 			// unless the "-g" option is used.
-			local = r.inFunc
+			if r.inFunc {
+				scope = declLocal
+			}
 		case "local":
 			if !r.inFunc {
 				r.errf("local: can only be used in a function\n")
 				r.exit.code = 1
 				return
 			}
-			local = true
+			scope = declLocal
 		case "export":
 			modes = append(modes, "-x")
 		case "readonly":
@@ -711,31 +1058,45 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 		case "nameref":
 			valType = "-n"
 		}
-	assignLoop:
+		flagsDone := false
 		for as := range r.flattenAssigns(cm.Args) {
-			fp := flagParser{remaining: []string{as.Name.Value}}
-			for fp.more() {
-				switch flag := fp.flag(); flag {
-				case "-x", "-r":
-					modes = append(modes, flag)
-				case "-a", "-A", "-n":
-					valType = flag
-				case "-g":
-					global = true
-				case "-f", "-p":
-					declQuery = flag
-				default:
-					r.errf("declare: invalid option %q\n", flag)
-					r.exit.code = 2
-					return
-				}
-				continue assignLoop
+			if r.stop(ctx) {
+				return // like Bash, an error abandons the rest
 			}
+			// Like Bash, flags are only parsed before the first name,
+			// and "--" ends them, so that a name may start with a dash.
+			if !flagsDone && as.Name.Value == "--" {
+				flagsDone = true
+				continue
+			}
+			if fp := (flagParser{remaining: []string{as.Name.Value}, plus: true}); !flagsDone && fp.more() {
+				for fp.more() {
+					switch flag := fp.flag(); flag {
+					case "-x", "-r":
+						modes = append(modes, flag)
+					case "-a", "-A", "-n":
+						valType = flag
+					case "-g":
+						scope = declGlobal
+					case "-f", "-p":
+						declQuery = flag
+					default:
+						r.errf("declare: invalid option %q\n", flag)
+						r.exit.code = 2
+						return
+					}
+				}
+				continue
+			}
+			named, flagsDone = true, true
 			name := as.Name.Value
 			if !syntax.ValidName(name) {
-				r.errf("declare: invalid name %q\n", name)
-				r.exit.code = 1
-				return
+				arg := name
+				if !as.Naked {
+					arg += "=" + r.literal(as.Value)
+				}
+				r.exit.code = r.invalidIdent(cm.Variant.Value, arg)
+				continue
 			}
 			if declQuery == "-f" {
 				// declare -f name: print function definition.
@@ -751,62 +1112,69 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 				}
 				continue
 			}
+			vr, inTemp := temp.own(name)
+			if !inTemp {
+				vr = r.lookupVar(name)
+			}
 			if declQuery == "-p" {
 				// declare -p name: print variable with attributes.
-				vr := r.lookupVar(name)
 				if !vr.Declared() {
 					r.errf("declare: %s: not found\n", name)
 					r.exit.code = 1
 					continue
 				}
-				flags := vr.Flags()
-				if flags == "" {
-					flags = "-"
-				}
-				switch vr.Kind {
-				case expand.Indexed:
-					r.outf("declare -%s %s=(", flags, name)
-					for i, v := range vr.List {
-						if i > 0 {
-							r.out(" ")
-						}
-						idx := i
-						if vr.Indexes != nil {
-							idx = vr.Indexes[i]
-						}
-						r.outf("[%d]=%q", idx, v)
-					}
-					r.out(")\n")
-				case expand.Associative:
-					r.outf("declare -%s %s=(", flags, name)
-					first := true
-					for k, v := range vr.Map {
-						if !first {
-							r.out(" ")
-						}
-						r.outf("[%s]=%q", k, v)
-						first = false
-					}
-					r.out(")\n")
-				default:
-					r.outf("declare -%s %s=%q\n", flags, name, vr.Str)
-				}
+				r.printDeclare(name, vr)
 				continue
 			}
-			vr := r.lookupVar(name)
+			if inTemp {
+				// Like Bash, a temporary variable is discarded with its
+				// environment, unless it is exported, made read-only, or
+				// declared as a local variable which starts from its value.
+				if len(modes) == 0 && scope != declLocal {
+					continue
+				}
+			} else if as.Naked && valType != "-n" {
+				// Attributes apply to the variable a nameref refers to.
+				name, vr = r.resolveName(name)
+			}
+			// Like Bash, a new local variable starts without a value,
+			// inheriting only the export attribute.
+			newLocal := scope == declLocal && !inTemp && !r.writeEnv.localInFunc(name)
+			if newLocal {
+				vr = expand.Variable{Exported: vr.Exported}
+			}
 			if as.Naked {
-				if valType == "-A" {
-					vr.Kind = expand.Associative
-				} else {
+				switch {
+				case valType == "-n":
+					// A nameref without a target yet; assigning to it
+					// sets the target.
+					vr.Kind, vr.Str = expand.NameRef, ""
+				case valType == "-a" || valType == "-A":
+					var err error
+					if vr, err = r.convertKind(name, vr, valType); err != nil {
+						r.exit.code = 1
+						continue
+					}
+				case newLocal || !vr.Declared():
+					// Like Bash, declare a string variable without a value.
+					vr.Kind = expand.String
+				case inTemp:
+					// Keep the temporary value.
+				default:
 					vr.Kind = expand.KeepValue
 				}
 			} else {
-				name, vr = r.assignVal(name, vr, as, valType)
+				var err error
+				if name, vr, err = r.assignVal(name, vr, as, valType); err != nil {
+					r.exit.code = 1
+					continue
+				}
 			}
-			if global {
-				vr.Local = false
-			} else if local {
-				vr.Local = true
+			if vr.Kind == expand.NameRef && vr.Str != "" {
+				if r.checkNameRefTarget(cm.Variant.Value, name, vr.Str, false) != nil {
+					r.exit.code = 1
+					continue
+				}
 			}
 			for _, mode := range modes {
 				switch mode {
@@ -816,7 +1184,13 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 					vr.ReadOnly = true
 				}
 			}
-			r.setVar(name, vr)
+			if err := r.setVarIn(name, vr, scope); err != nil {
+				r.varErr(fmt.Errorf("%s: %w", cm.Variant.Value, err))
+				r.exit.code = 1
+			}
+		}
+		if !named {
+			r.listDecls(cm.Variant.Value == "local", modes, valType, declQuery)
 		}
 	case *syntax.TimeClause:
 		start := time.Now()
@@ -841,6 +1215,109 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 	}
 }
 
+// printDeclare prints a declare command which recreates a variable,
+// like Bash's `declare -p`.
+// Values are quoted differently than in Bash,
+// and associative array keys are sorted.
+func (r *Runner) printDeclare(name string, vr expand.Variable) {
+	flags := vr.Flags()
+	if flags == "" {
+		flags = "-"
+	}
+	r.outf("declare -%s %s", flags, name)
+	if !vr.IsSet() {
+		r.out("\n")
+		return
+	}
+	switch vr.Kind {
+	case expand.Indexed:
+		r.out("=(")
+		for i, v := range vr.List {
+			if i > 0 {
+				r.out(" ")
+			}
+			idx := i
+			if vr.Indexes != nil {
+				idx = vr.Indexes[i]
+			}
+			r.outf("[%d]=%s", idx, quoteBash(v))
+		}
+		r.out(")\n")
+	case expand.Associative:
+		r.out("=(")
+		sep := ""
+		for _, k := range slices.Sorted(maps.Keys(vr.Map)) {
+			r.outf("%s[%s]=%s", sep, quoteBash(k), quoteBash(vr.Map[k]))
+			sep = " "
+		}
+		r.out(")\n")
+	default:
+		r.outf("=%s\n", quoteBash(vr.Str))
+	}
+}
+
+// listDecls lists variables like Bash's declaration builtins when given no names.
+// The local builtin lists the local variables of the current function.
+func (r *Runner) listDecls(local bool, modes []string, valType, declQuery string) {
+	switch {
+	case declQuery == "-f":
+		// TODO: list all functions, and support -F.
+		return
+	case !local && len(modes) == 0 && valType == "" && declQuery == "":
+		// TODO: list variables and functions like Bash's `set` builtin.
+		return
+	}
+	names := make(map[string]string) // normalized to original names
+	for name := range r.writeEnv.Each {
+		if syntax.ValidName(name) {
+			names[r.writeEnv.normalize(name)] = name
+		}
+	}
+	for _, name := range slices.Sorted(maps.Values(names)) {
+		if local && !r.writeEnv.localInFunc(name) {
+			continue
+		}
+		vr := r.lookupVar(name)
+		if !vr.Declared() {
+			continue
+		}
+		if !local && !declMatches(vr, modes, valType) {
+			continue
+		}
+		r.printDeclare(name, vr)
+	}
+}
+
+// declMatches reports whether a declaration builtin with no names lists a variable.
+// Like Bash, -a and -A require an array type, and the other attributes
+// match any variable which has any of them.
+func declMatches(vr expand.Variable, modes []string, valType string) bool {
+	switch valType {
+	case "-a":
+		if vr.Kind != expand.Indexed {
+			return false
+		}
+	case "-A":
+		if vr.Kind != expand.Associative {
+			return false
+		}
+	case "-n":
+		modes = append(slices.Clip(modes), valType)
+	}
+	if len(modes) == 0 {
+		return true
+	}
+	for _, mode := range modes {
+		switch {
+		case mode == "-x" && vr.Exported,
+			mode == "-r" && vr.ReadOnly,
+			mode == "-n" && vr.Kind == expand.NameRef:
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Runner) trapCallback(ctx context.Context, callback, name string) {
 	if callback == "" {
 		return // nothing to do
@@ -861,8 +1338,64 @@ func (r *Runner) trapCallback(ctx context.Context, callback, name string) {
 	}
 	oldExit, oldLastExit := r.exit, r.lastExit
 	r.lastExit = r.exit
-	r.stmts(ctx, file.Stmts)
+	r.scriptStmts(ctx, file.Stmts)
 	r.exit, r.lastExit = oldExit, oldLastExit // traps on EXIT or ERR should not modify the result
+}
+
+// pipeElem runs a pipeline element holding its end of the pipe,
+// which a nested pipeline hands to its last element.
+func (r *Runner) pipeElem(ctx context.Context, st *syntax.Stmt, end io.Closer, handed []*stmtHold) {
+	n := len(r.holds)
+	h := r.hold(end, end)
+	switch cm := st.Cmd.(type) {
+	case *syntax.CallExpr:
+		r.execHolds = append(handed, h)
+	case *syntax.BinaryCmd:
+		if cm.Op == syntax.Pipe || cm.Op == syntax.PipeAll {
+			r.execHolds = append(handed, h)
+		}
+	}
+	r.stmt(ctx, st)
+	r.releaseHolds(n)
+}
+
+// pipeElemInLoop reports whether a pipeline element keeps the enclosing loop.
+// Like in Bash, a simple command does, so that break or continue only end
+// its subshell, whereas a compound command like { break; } does not.
+func pipeElemInLoop(st *syntax.Stmt) bool {
+	switch cm := st.Cmd.(type) {
+	case *syntax.CallExpr:
+		return true
+	case *syntax.BinaryCmd: // the elements of a longer pipeline
+		return cm.Op == syntax.Pipe || cm.Op == syntax.PipeAll
+	}
+	return false
+}
+
+// prefixAssigns returns a temporary environment for a command's prefix
+// assignments. Like in Bash, a function sees it as its caller's scope,
+// and each assignment after the first expands within it.
+func (r *Runner) prefixAssigns(assigns []*syntax.Assign) *overlayEnviron {
+	parent := r.writeEnv
+	temp := &overlayEnviron{parent: parent, kind: scopeTemp}
+	r.writeEnv = temp
+	for _, as := range assigns {
+		// The temporary variable starts from the string value,
+		// so that x+=y appends and arrays are replaced.
+		name, prev := r.resolveName(as.Name.Value)
+		scalar := expand.Variable{Set: prev.IsSet(), Kind: expand.String, Str: prev.String()}
+		name, vr, err := r.assignVal(name, scalar, as, "")
+		if err == errAbandoned {
+			break
+		} else if err != nil {
+			continue
+		}
+		vr.Exported = true // always exported
+		// Like Bash, report any error and run the command anyway.
+		r.varErr(temp.set(name, vr))
+	}
+	r.writeEnv = parent
+	return temp
 }
 
 func (r *Runner) flattenAssigns(args []*syntax.Assign) iter.Seq[*syntax.Assign] {
@@ -884,9 +1417,7 @@ func (r *Runner) flattenAssigns(args []*syntax.Assign) iter.Seq[*syntax.Assign] 
 				if !ok {
 					as.Naked = true
 				} else {
-					as.Value = &syntax.Word{Parts: []syntax.WordPart{
-						&syntax.Lit{Value: val},
-					}}
+					as.Value = expandedWord(val)
 				}
 				if !yield(as) {
 					return
@@ -945,12 +1476,49 @@ func (r *Runner) stmts(ctx context.Context, stmts []*syntax.Stmt) {
 	}
 }
 
+// scriptStmts runs the statements of a script, such as a file or the
+// argument to eval. Bash reads and runs a script one line at a time, and an
+// error such as assigning to a read-only variable abandons the commands
+// being run without exiting the shell, so we skip the rest of the line
+// and resume at the next one. With errexit, the shell exits instead.
+func (r *Runner) scriptStmts(ctx context.Context, stmts []*syntax.Stmt) {
+	for i := 0; i < len(stmts); i++ {
+		r.stmt(ctx, stmts[i])
+		if !r.endDiscard() {
+			continue
+		}
+		// Only a separator lets the next statement start on the same line.
+		for i+1 < len(stmts) && stmts[i].Semicolon.IsValid() &&
+			stmts[i+1].Pos().Line() == stmts[i].Semicolon.Line() {
+			i++
+		}
+	}
+}
+
+// endDiscard stops abandoning commands after an error, reporting whether
+// the shell carries on rather than exit; see [Runner.scriptStmts].
+func (r *Runner) endDiscard() bool {
+	if !r.exit.discarding {
+		return false
+	}
+	r.exit.discarding = false
+	if r.opts[optErrExit] {
+		return false
+	}
+	r.exit.exiting = false
+	return true
+}
+
 func (r *Runner) hdocReader(rd *syntax.Redirect) (stdinFile, error) {
 	pr, pw, err := newPipe()
 	if err != nil {
 		return nil, err
 	}
 	hdoc := r.hdocString(rd)
+	if hdocNeedsNewline(rd) {
+		// Like Bash, end a body cut short by EOF or a backquote with a newline.
+		hdoc += "\n"
+	}
 	// We write to the pipe in a new goroutine,
 	// as pipe writes may block once the buffer gets full.
 	// We still construct and buffer the entire heredoc first,
@@ -964,6 +1532,7 @@ func (r *Runner) hdocReader(rd *syntax.Redirect) (stdinFile, error) {
 
 // hdocQuotedDelim reports whether a here-document delimiter word is quoted,
 // as in "<<'EOF'" or "<<\EOF", which makes its body literal.
+// Keep in sync with unquotedWordBytes in the syntax package.
 func hdocQuotedDelim(word *syntax.Word) bool {
 	for _, wp := range word.Parts {
 		switch wp := wp.(type) {
@@ -981,8 +1550,6 @@ func hdocQuotedDelim(word *syntax.Word) bool {
 // hdocWord returns a here-document body, or one of its lines, as a string.
 // A quoted delimiter, as in "<<'EOF'", makes the body literal,
 // in which case the parser only gives us literal parts.
-// Note that a partly quoted delimiter, such as "<<'A'B",
-// is not spotted by the parser either, so we still expand its body.
 func (r *Runner) hdocWord(word *syntax.Word, quoted bool) string {
 	if quoted {
 		if lit := word.Lit(); lit != "" {
@@ -1005,9 +1572,6 @@ func (r *Runner) hdocString(rd *syntax.Redirect) string {
 	var buf strings.Builder
 	var cur []syntax.WordPart
 	flushLine := func() {
-		if buf.Len() > 0 {
-			buf.WriteByte('\n')
-		}
 		buf.WriteString(r.hdocWord(&syntax.Word{Parts: cur}, quoted))
 		cur = cur[:0]
 	}
@@ -1021,9 +1585,12 @@ func (r *Runner) hdocString(rd *syntax.Redirect) string {
 		for part := range strings.SplitSeq(lit.Value, "\n") {
 			if !first {
 				flushLine()
+				buf.WriteByte('\n')
 			}
 			first = false
-			part = strings.TrimLeft(part, "\t")
+			if len(cur) == 0 { // not after an expansion or escaped newline
+				part = strings.TrimLeft(part, "\t")
+			}
 			cur = append(cur, &syntax.Lit{Value: part})
 		}
 	}
@@ -1031,7 +1598,19 @@ func (r *Runner) hdocString(rd *syntax.Redirect) string {
 	return buf.String()
 }
 
-func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (io.Closer, error) {
+// hdocNeedsNewline reports whether a here-document body was cut short
+// in the middle of a line, by EOF or by a closing backquote.
+// Keep in sync with the copy in the syntax package's printer.
+func hdocNeedsNewline(rd *syntax.Redirect) bool {
+	if rd.Hdoc == nil || rd.ClosePos.IsValid() {
+		return false
+	}
+	lit, ok := rd.Hdoc.Parts[len(rd.Hdoc.Parts)-1].(*syntax.Lit)
+	return !ok || !strings.HasSuffix(lit.Value, "\n")
+}
+
+// redir applies a redirection, returning a hold on the file it opened, if any.
+func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (*stmtHold, error) {
 	// Note that Hdoc is nil for an empty here-document.
 	if rd.Op == syntax.Hdoc || rd.Op == syntax.DashHdoc {
 		pr, err := r.hdocReader(rd)
@@ -1039,7 +1618,7 @@ func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (io.Closer, err
 			return nil, err
 		}
 		r.stdin = pr
-		return pr, nil
+		return r.hold(pr, pr), nil
 	}
 
 	orig := &r.stdout
@@ -1071,7 +1650,7 @@ func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (io.Closer, err
 			io.WriteString(pw, "\n")
 			pw.Close()
 		}()
-		return pr, nil
+		return r.hold(pr, pr), nil
 	case syntax.DplOut:
 		switch arg {
 		case "1":
@@ -1105,7 +1684,7 @@ func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (io.Closer, err
 	case syntax.RdrOut, syntax.RdrAll:
 		mode = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
 	}
-	f, err := r.open(ctx, arg, mode, 0o644, false)
+	f, err := r.open(ctx, arg, mode, 0o666, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1116,6 +1695,7 @@ func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (io.Closer, err
 			return nil, err
 		}
 		r.stdin = stdin
+		return r.hold(f, stdin), nil
 	case syntax.RdrOut, syntax.AppOut:
 		*orig = f
 	case syntax.RdrAll, syntax.AppAll:
@@ -1124,7 +1704,7 @@ func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (io.Closer, err
 	default:
 		return nil, fmt.Errorf("unhandled redirect op: %v", rd.Op)
 	}
-	return f, nil
+	return r.hold(f, f), nil
 }
 
 func (r *Runner) loopStmtsBroken(ctx context.Context, stmts []*syntax.Stmt) bool {
@@ -1159,7 +1739,14 @@ func (r *Runner) call(ctx context.Context, pos syntax.Pos, args []string) {
 		}
 	}
 	name := args[0]
+	if r.Funcs[name] != nil || r.isBuiltin(name) {
+		r.execHolds = nil // the files may be used after any program they start
+	}
 	if body := r.Funcs[name]; body != nil {
+		r.reportBgStart(0) // not one external program
+		if !r.enterCall(name, &r.callDepth) {
+			return
+		}
 		// stack them to support nested func calls
 		oldParams := r.Params
 		r.Params = args[1:]
@@ -1167,9 +1754,8 @@ func (r *Runner) call(ctx context.Context, pos syntax.Pos, args []string) {
 		r.inFunc = true
 
 		// Functions run in a nested scope.
-		// Note that [Runner.exec] below does something similar.
 		origEnv := r.writeEnv
-		r.writeEnv = &overlayEnviron{parent: r.writeEnv, funcScope: true}
+		r.writeEnv = &overlayEnviron{parent: r.writeEnv, kind: scopeFunc}
 
 		r.stmt(ctx, body)
 
@@ -1177,14 +1763,38 @@ func (r *Runner) call(ctx context.Context, pos syntax.Pos, args []string) {
 
 		r.Params = oldParams
 		r.inFunc = oldInFunc
+		r.callDepth--
 		r.exit.returning = false
 		return
 	}
-	if IsBuiltin(name) {
-		r.exit = r.builtin(ctx, pos, name, args[1:])
+	if r.isBuiltin(name) {
+		r.reportBgStart(0) // not one external program
+		exiting := r.exit.exiting
+		exit := r.builtin(ctx, pos, name, args[1:])
+		if r.exit.exiting && !exiting {
+			// An expansion error within the builtin, like in the subscript
+			// of `unset 'a[1/0]'`, abandons the line or exits the shell.
+			return
+		}
+		r.exit = exit
 		return
 	}
 	r.exec(ctx, pos, args)
+}
+
+// maxCallDepth is the maximum number of nested function calls and sourced files,
+// similar to FUNCNEST in Bash and Zsh. Nested eval calls are limited separately.
+const maxCallDepth = 1000
+
+// enterCall increments depth, or reports false along with
+// a fatal error if [maxCallDepth] is reached.
+func (r *Runner) enterCall(name string, depth *int) bool {
+	if *depth >= maxCallDepth {
+		r.exit.fatal(fmt.Errorf("%s: maximum nesting level exceeded (%d)", name, maxCallDepth))
+		return false
+	}
+	*depth++
+	return true
 }
 
 func (r *Runner) exec(ctx context.Context, pos syntax.Pos, args []string) {
@@ -1192,19 +1802,14 @@ func (r *Runner) exec(ctx context.Context, pos syntax.Pos, args []string) {
 }
 
 func (r *Runner) open(ctx context.Context, path string, flags int, mode os.FileMode, print bool) (io.ReadWriteCloser, error) {
-	// If we are opening a FIFO temporary file created by the interpreter itself,
-	// don't pass this along to the open handler as it will not work at all
-	// unless [os.OpenFile] is used directly with it.
-	// Matching by directory and basename prefix isn't perfect, but works.
-	//
-	// If we want FIFOs to use a handler in the future, they probably
-	// need their own separate handler API matching Unix-like semantics.
-	dir, name := filepath.Split(path)
-	dir = strings.TrimSuffix(dir, "/")
-	if dir == r.tempDir && strings.HasPrefix(name, fifoNamePrefix) {
-		return os.OpenFile(path, flags, mode)
+	// The path of an active process substitution is opened by its own
+	// handler; for example, the named pipes created by the default handler
+	// can only be opened directly via [os.OpenFile].
+	if open := r.procSubsts.lookup(path); open != nil {
+		return open(ctx, flags)
 	}
 
+	mode &^= r.umask // like bash, apply the shell's umask to created files
 	f, err := r.openHandler(r.handlerCtx(ctx, handlerKindOpen, todoPos), path, flags, mode)
 	// TODO: support wrapped PathError returned from openHandler.
 	switch err.(type) {

@@ -19,6 +19,30 @@ func IndexedMax(list []string, indexes []int) int {
 	return len(list) - 1
 }
 
+// IndexedAbs returns index k of an indexed array, where a negative k counts
+// back from one past the maximum index. ok is false if the result is still
+// negative.
+func IndexedAbs(list []string, indexes []int, k int) (_ int, ok bool) {
+	if k < 0 {
+		k += IndexedMax(list, indexes) + 1
+	}
+	return k, k >= 0
+}
+
+// IndexedElem returns the element of an indexed array at index k.
+func IndexedElem(list []string, indexes []int, k int) (string, bool) {
+	if indexes != nil {
+		if pos, ok := slices.BinarySearch(indexes, k); ok {
+			return list[pos], true
+		}
+		return "", false
+	}
+	if k >= 0 && k < len(list) {
+		return list[k], true
+	}
+	return "", false
+}
+
 // SetIndexedElem returns list and indexes with the element at index k set,
 // converting a dense array to a sparse one when setting index k would
 // otherwise leave a hole. The index k must not be negative.
@@ -31,10 +55,7 @@ func SetIndexedElem(list []string, indexes []int, k int, val string) ([]string, 
 		if k == len(list) {
 			return append(list, val), nil
 		}
-		indexes = make([]int, len(list), len(list)+1)
-		for i := range indexes {
-			indexes[i] = i
-		}
+		indexes = denseIndexes(len(list), len(list)+1)
 	}
 	pos, ok := slices.BinarySearch(indexes, k)
 	if ok {
@@ -56,10 +77,7 @@ func DeleteIndexedElem(list []string, indexes []int, k int) ([]string, []int) {
 		if k == len(list)-1 {
 			return list[:k], nil
 		}
-		indexes = make([]int, len(list))
-		for i := range indexes {
-			indexes[i] = i
-		}
+		indexes = denseIndexes(len(list), len(list))
 	}
 	pos, ok := slices.BinarySearch(indexes, k)
 	if !ok {
@@ -68,6 +86,15 @@ func DeleteIndexedElem(list []string, indexes []int, k int) ([]string, []int) {
 	list = slices.Delete(list, pos, pos+1)
 	indexes = slices.Delete(indexes, pos, pos+1)
 	return list, CanonicalIndexes(indexes)
+}
+
+// denseIndexes returns 0, 1, 2, and so on up to n-1, with the given capacity.
+func denseIndexes(n, capacity int) []int {
+	indexes := make([]int, n, capacity)
+	for i := range indexes {
+		indexes[i] = i
+	}
+	return indexes
 }
 
 // CanonicalIndexes returns nil when indexes is simply 0, 1, 2, and so on,

@@ -4,6 +4,21 @@
 // Package interp implements an interpreter to execute shell programs
 // parsed by the [syntax] package as either [syntax.LangBash]
 // or [syntax.LangPOSIX], behaving like Bash as a result.
+// Other language variants, such as [syntax.LangZsh], are not supported.
+// Output may differ from Bash in style or cosmetic choices, like `declare -p`.
+//
+// Scripts run without a system shell, so they work on any platform including Windows.
+// Handlers such as [ExecHandler], [OpenHandler], and [ReadDirHandler2]
+// replace how programs are executed and files are accessed,
+// allowing scripts to be controlled or run against virtual filesystems.
+// The [mvdan.cc/sh/x/coreutils] package provides portable
+// implementations of common utilities like cat, cp, and find.
+//
+// Note that hanlders do not provide a sandbox or any other sort of OS-level isolation.
+// For example, an [OpenHandler] refusing access to the /etc directory
+// can be foiled by [ExecHandler] allowing access to external programs like cat.
+// Expansions and the values of variables are limited in size; see [expand].
+// Scripts can still use unbounded memory or time over many commands.
 //
 // The interpreter currently aims to behave like a non-interactive shell,
 // which is how most shells run scripts, and is more useful to machines.
@@ -23,6 +38,8 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"mvdan.cc/sh/v3/expand"
@@ -51,14 +68,29 @@ type Runner struct {
 
 	// writeEnv overlays [Runner.Env] so that we can write environment variables
 	// as an overlay.
-	writeEnv expand.WriteEnviron
+	writeEnv *overlayEnviron
 
 	// Dir specifies the working directory of the command, which must be an
 	// absolute path. It can only be set via [Dir].
+	//
+	// TODO(v4): on Windows, Dir, PWD, tilde expansion, and glob results use
+	// backslashes, and some paths are split on them, even though a backslash
+	// is the shell's escape character. Like busybox-w32, always use
+	// slash-separated paths with a volume prefix such as C:/foo or //srv/share,
+	// treating backslashes only as escapes, and convert at the OS boundary.
+	// Environment values imported from the OS stay as-is; see the TODO on
+	// [expand.Config.ReadDir2] for the globbing side. [internal.PathsFor]
+	// already applies this model to a virtual filesystem's Unix paths.
 	Dir string
 
 	// tempDir is either $TMPDIR from [Runner.Env], or [os.TempDir].
 	tempDir string
+
+	// umask is the file mode creation mask, as set by the umask builtin.
+	// It starts at 022 regardless of the process umask, which the kernel
+	// still applies on top, and only affects files created by redirections,
+	// as external commands do not inherit it.
+	umask os.FileMode
 
 	// Params are the current shell parameters, e.g. from running a shell
 	// file or calling a function. Accessible via the $@/$* family of vars.
@@ -68,12 +100,17 @@ type Runner struct {
 	// Separate maps - note that bash allows a name to be both a var and a
 	// func simultaneously.
 	// Vars is mostly superseded by Env at this point.
-	// TODO(v4): remove these
+	// TODO(v4): remove these, and unexport Env, Dir, and Params above
+	// in favor of methods.
 
 	Vars  map[string]expand.Variable
 	Funcs map[string]*syntax.Stmt
 
 	alias map[string]alias
+
+	// sharedFuncs and sharedAlias are set when Funcs and alias are shared
+	// with a parent shell; see [Runner.subshell].
+	sharedFuncs, sharedAlias bool
 
 	// callHandler is a function allowing to replace a simple command's
 	// arguments. It may be nil.
@@ -87,6 +124,11 @@ type Runner struct {
 	// The slice is needed to preserve the relative order of middlewares.
 	execMiddlewares []func(ExecHandlerFunc) ExecHandlerFunc
 
+	// execHandlerIsDefault records whether execHandler is [DefaultExecHandler]
+	// with no middleware, in which case background statements can expect it
+	// to report a started process via [Runner.reportBgStart].
+	execHandlerIsDefault bool
+
 	// openHandler is a function responsible for opening files. It must not be nil.
 	openHandler OpenHandlerFunc
 
@@ -99,6 +141,18 @@ type Runner struct {
 
 	// accessHandler is a function responsible for checking file access. It must be non-nil.
 	accessHandler AccessHandlerFunc
+
+	// procSubstHandler is a function responsible for setting up process
+	// substitutions. It must be non-nil.
+	procSubstHandler ProcSubstHandlerFunc
+
+	// holds are held by the statements being run here or by a parent;
+	// see [stmtHold]. Only a background subshell acquires its own.
+	holds []*stmtHold
+
+	// procSubsts tracks this runner's active process substitutions;
+	// see [procSubstRegistry]. It must be non-nil.
+	procSubsts *procSubstRegistry
 
 	stdin  stdinFile // e.g. the read end of a pipe
 	stdout io.Writer
@@ -128,6 +182,17 @@ type Runner struct {
 	inSource     bool
 	handlingTrap bool // whether we're currently in a trap callback
 
+	// callDepth counts the nested function calls and sourced files,
+	// and evalDepth the nested eval calls,
+	// to stop infinite recursion before it overflows the Go stack.
+	callDepth, evalDepth int
+
+	// stmtDepth counts the nested statements being run, including via
+	// function calls or command substitutions, as well as the nesting of
+	// test expressions and expansions surrounding them,
+	// to stop deep nesting or recursion before it overflows the Go stack.
+	stmtDepth int
+
 	// track if a sourced script set positional parameters
 	sourceSetParams bool
 
@@ -145,12 +210,45 @@ type Runner struct {
 	lastExpandExit exitStatus // used to surface exit statuses while expanding fields
 
 	// bgProcs holds all background shells spawned by this runner.
-	// Their PIDs are 1-indexed, from 1 to len(bgProcs), with a "g" prefix
-	// to distinguish them from real PIDs on the host operating system.
+	// As they run as goroutines rather than forked processes, they have
+	// fake PIDs; see [bgProc.id].
 	//
 	// Note that each shell only tracks its direct children;
 	// subshells do not share nor inherit the background PIDs they can wait for.
 	bgProcs []bgProc
+
+	// bgJobs counts the goroutines for background shells and process
+	// substitutions, which may outlive [Runner.Run]; see [Runner.WaitBackground].
+	// Copies made via [Runner.Subshell] have their own, as they may start
+	// jobs while this runner waits, and so does a job, to wait for the jobs
+	// started within it. It must be non-nil.
+	bgJobs *sync.WaitGroup
+
+	// jobsCtx, when non-nil, is the context which ends background jobs
+	// instead of the one given to Run; see [BackgroundContext].
+	jobsCtx context.Context
+
+	// pipeProcSubsts holds the done channels of the process substitutions
+	// started by the last command of a pipeline, which runs in a subshell.
+	// They are not jobs of this shell, but a plain wait still waits for them.
+	pipeProcSubsts []chan struct{}
+
+	// bgStarted is non-nil when this runner is a background subshell
+	// whose statement may amount to starting one external program;
+	// the runner reports through it once via [Runner.reportBgStart].
+	bgStarted chan int
+
+	// bgDropHolds is set on a background job until its statement has set
+	// its standard streams; see [Runner.dropUnusedHolds].
+	bgDropHolds bool
+
+	// execHolds are only used by the current simple command;
+	// see [Runner.execStarted].
+	execHolds []*stmtHold
+
+	// cmdSubst is the innermost command substitution this runner is within,
+	// if any, which stops the runner once it fails; see [Runner.stop].
+	cmdSubst *cmdSubstWriter
 
 	opts runnerOpts
 
@@ -173,6 +271,15 @@ type Runner struct {
 	// It is consumed by the enclosing statement once it finishes.
 	keepRedirs bool
 
+	// keptFiles holds the files opened by redirections which were kept
+	// by "exec", to be closed when the shell or subshell exits.
+	// TODO: close a file once "exec" replaces it, like other shells do.
+	keptFiles []*stmtHold
+
+	// disabledBuiltins holds the names turned off by `enable -n`, which are
+	// then looked up as external commands like bash does.
+	disabledBuiltins map[string]bool
+
 	// Fake signal callbacks
 	callbackErr  string
 	callbackExit string
@@ -181,10 +288,6 @@ type Runner struct {
 // exitStatus holds the state of the shell after running one command.
 // Beyond the exit status code, it also holds whether the shell should return or exit,
 // as well as any Go error values that should be given back to the user.
-//
-// TODO(v4): consider replacing ExitStatus with a struct like this,
-// so that an [ExecHandlerFunc] can e.g. mimic `exit 0` or fatal errors
-// with specific exit codes.
 type exitStatus struct {
 	// code is the exit status code.
 	// When code is zero, err must be nil.
@@ -194,6 +297,10 @@ type exitStatus struct {
 	returning bool // whether the current function `return`ed
 	exiting   bool // whether the current shell is exiting
 	fatalExit bool // whether the current shell is exiting due to a fatal error; err below must not be nil
+
+	// discarding is set along with exiting when an error abandons the
+	// commands being run without exiting the shell; see [Runner.scriptStmts].
+	discarding bool
 
 	// err holds the error information for a non-zero exit status code or fatal error.
 	// Used so that running a single statement with a custom handler
@@ -223,6 +330,17 @@ func (e *exitStatus) oneIf(b bool) {
 	}
 }
 
+// discard fails the current command and abandons the rest of its line,
+// unless the shell is already exiting.
+func (e *exitStatus) discard() {
+	if e.exiting && !e.discarding {
+		return
+	}
+	e.code = 1
+	e.exiting = true
+	e.discarding = true
+}
+
 func (e *exitStatus) fatal(err error) {
 	if e.fatalExit || err == nil {
 		return
@@ -239,7 +357,14 @@ func (e *exitStatus) fromHandlerError(err error) {
 	if err == nil {
 		return
 	}
-	if exit, ok := errors.AsType[errBuiltinExitStatus](err); ok {
+	if se, ok := errors.AsType[*ExitError](err); ok {
+		e.code = se.status
+		e.exiting = true
+		if se.fatal {
+			e.fatalExit = true
+			e.err = err
+		}
+	} else if exit, ok := errors.AsType[errBuiltinExitStatus](err); ok {
 		*e = exitStatus(exit)
 	} else if es, ok := errors.AsType[ExitStatus](err); ok {
 		e.err = err
@@ -255,11 +380,79 @@ type bgProc struct {
 	done chan struct{}
 
 	exit *exitStatus
+
+	// id is what $! expands to: a fake PID such as "g1", 1-indexed and
+	// prefixed to distinguish it from real PIDs on the host operating
+	// system, or the real process ID once started delivers a non-zero one.
+	// Read it via [Runner.bgProcID].
+	id string
+
+	// procSubst is set for a process substitution rather than a job.
+	procSubst bool
+
+	// started, when non-nil, delivers the report from [Runner.reportBgStart]:
+	// the process ID when the background statement started exactly one
+	// external program, and zero otherwise.
+	started chan int
+
+	// The fields below are only set for jobs; see jobs.go.
+
+	num      int                     // the job number, starting at 1
+	stmt     *syntax.Stmt            // the statement run in the background
+	cancel   context.CancelCauseFunc // used by kill, as a job is a goroutine
+	hidden   bool                    // disowned, or finished and reported
+	notified bool                    // listed as running; see jobs -n
+}
+
+// newBgProc returns a background job with the next fake PID.
+func (r *Runner) newBgProc() bgProc {
+	return bgProc{
+		done: make(chan struct{}),
+		exit: new(exitStatus),
+		id:   "g" + strconv.Itoa(len(r.bgProcs)+1),
+	}
+}
+
+// bgProcID returns what $! expands to for a background job,
+// waiting for the job's report first when one is pending;
+// see [Runner.reportBgStart].
+func (r *Runner) bgProcID(bg *bgProc) string {
+	if bg.started != nil {
+		if pid := <-bg.started; pid != 0 {
+			bg.id = strconv.Itoa(pid)
+		}
+		bg.started = nil
+	}
+	return bg.id
+}
+
+// lookupBgProc finds a background job by a string that $! expanded to.
+func (r *Runner) lookupBgProc(arg string) (*bgProc, bool) {
+	// Iterate backwards so that, if the OS reused a PID,
+	// we find the most recent background job.
+	for i := range slices.Backward(r.bgProcs) {
+		if bg := &r.bgProcs[i]; r.bgProcID(bg) == arg {
+			return bg, true
+		}
+	}
+	return nil, false
 }
 
 type alias struct {
 	args  []*syntax.Word
 	blank bool
+}
+
+// String returns the alias value as printed by `alias` and `type`.
+func (a alias) String() string {
+	var sb strings.Builder
+	if len(a.args) > 0 {
+		syntax.NewPrinter().Print(&sb, &syntax.CallExpr{Args: a.args})
+	}
+	if a.blank {
+		sb.WriteByte(' ')
+	}
+	return sb.String()
 }
 
 // New creates a new Runner, applying a number of options. If applying any of
@@ -270,11 +463,19 @@ type alias struct {
 // standard output writer means that the output will be discarded.
 func New(opts ...RunnerOption) (*Runner, error) {
 	r := &Runner{
-		usedNew:        true,
-		openHandler:    DefaultOpenHandler(),
-		readDirHandler: DefaultReadDirHandler2(),
-		statHandler:    DefaultStatHandler(),
-		accessHandler:  DefaultAccessHandler(),
+		usedNew:              true,
+		execHandlerIsDefault: true,
+		openHandler:          DefaultOpenHandler(),
+		readDirHandler:       DefaultReadDirHandler2(),
+		statHandler:          DefaultStatHandler(),
+		accessHandler:        DefaultAccessHandler(),
+		procSubstHandler:     DefaultProcSubstHandler(),
+		procSubsts:           &procSubstRegistry{},
+		bgJobs:               new(sync.WaitGroup),
+
+		// Options like Params("-o") may print before StdIO is applied.
+		stdout: io.Discard,
+		stderr: io.Discard,
 	}
 	r.dirStack = r.dirBootstrap[:0]
 	// turn "on" the default Bash options
@@ -297,9 +498,6 @@ func New(opts ...RunnerOption) (*Runner, error) {
 			return nil, err
 		}
 	}
-	if r.stdout == nil || r.stderr == nil {
-		StdIO(r.stdin, r.stdout, r.stderr)(r)
-	}
 	return r, nil
 }
 
@@ -307,14 +505,14 @@ func New(opts ...RunnerOption) (*Runner, error) {
 // It can also be applied directly on an existing Runner,
 // such as interp.Params("-e")(runner) or interp.StdIO(nil, w, w)(runner).
 //
-// Note that [Env] and [Dir] only take effect the next time that the runner is
-// reset, as [Runner.Reset] derives state from them, such as the variables and
-// the value of PWD. Since running a node only resets a runner the first time
-// around, applying either option after a run requires an explicit reset.
+// Note that [Env] only takes effect the next time that the runner is reset,
+// as [Runner.Reset] derives state from it, such as the variables. Since running
+// a node only resets a runner the first time around, applying it after a run
+// requires an explicit reset.
 type RunnerOption func(*Runner) error
 
-// TODO(v4): consider making [Env] and [Dir] fail when applied after a reset,
-// rather than being silently held back until the next one.
+// TODO(v4): with an options struct, [Env] cannot be applied after a reset,
+// where it is silently held back until the next one.
 
 // Env sets the interpreter's environment. If nil, a copy of the current
 // process's environment is used.
@@ -330,34 +528,52 @@ func Env(env expand.Environ) RunnerOption {
 
 // Dir sets the interpreter's working directory. If empty, the process's current
 // directory is used.
+//
+// After a reset, such as on a copy made by [Runner.Subshell], it acts like the
+// cd builtin, resolving a relative path against the current directory and
+// updating PWD and OLDPWD. [Runner.Reset] restores the initial directory.
 func Dir(path string) RunnerOption {
 	return func(r *Runner) error {
+		path := path // the option may be applied more than once
 		if path == "" {
-			path, err := os.Getwd()
-			if err != nil {
-				if runtime.GOOS == "js" {
-					// js/wasm has no working directory; virtual
-					// filesystems set Runner.Dir themselves
-					r.Dir = "/"
-					return nil
-				}
+			wd, err := os.Getwd()
+			switch {
+			case err == nil:
+				path = wd
+			case runtime.GOOS == "js":
+				// js/wasm has no working directory; virtual
+				// filesystems set Runner.Dir themselves
+				path = "/"
+			default:
 				return fmt.Errorf("could not get current dir: %w", err)
 			}
+		} else if !r.didReset {
+			var err error
+			if path, err = filepath.Abs(path); err != nil {
+				return fmt.Errorf("could not get absolute dir: %w", err)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				return fmt.Errorf("could not stat: %w", err)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("%s is not a directory", path)
+			}
+		}
+		if !r.didReset {
 			r.Dir = path
 			return nil
 		}
-		path, err := filepath.Abs(path)
+		path, err := r.checkDir(context.Background(), path)
 		if err != nil {
-			return fmt.Errorf("could not get absolute dir: %w", err)
+			return err
 		}
-		info, err := os.Stat(path)
-		if err != nil {
-			return fmt.Errorf("could not stat: %w", err)
+		for _, name := range [...]string{"PWD", "OLDPWD"} {
+			if _, vr := r.resolveName(name); vr.ReadOnly {
+				return fmt.Errorf("%s: %w", name, errReadOnly)
+			}
 		}
-		if !info.IsDir() {
-			return fmt.Errorf("%s is not a directory", path)
-		}
-		r.Dir = path
+		r.setDir(path)
 		return nil
 	}
 }
@@ -368,6 +584,24 @@ func Dir(path string) RunnerOption {
 func Interactive(enabled bool) RunnerOption {
 	return func(r *Runner) error {
 		r.opts[optExpandAliases] = enabled
+		return nil
+	}
+}
+
+// BackgroundContext sets the context which background jobs follow, so that they
+// outlive the context given to [Runner.Run], such as one for each line typed at
+// an interactive prompt. Like in an interactive shell, interrupting a command
+// then stops neither the jobs it started nor those started earlier.
+// The jobs still see the values of the context given to Run.
+//
+// To stop the jobs, including disowned ones, cancel ctx and call
+// [Runner.WaitBackground]. They exit with status 129, like jobs sent SIGHUP
+// when a terminal hangs up.
+// Process substitutions still follow the context given to Run, as they are
+// part of the command which uses them.
+func BackgroundContext(ctx context.Context) RunnerOption {
+	return func(r *Runner) error {
+		r.jobsCtx = ctx
 		return nil
 	}
 }
@@ -384,20 +618,25 @@ func Interactive(enabled bool) RunnerOption {
 // See [BashOpts] for the Bash options which "set" cannot change.
 func Params(args ...string) RunnerOption {
 	return func(r *Runner) error {
-		fp := flagParser{remaining: args}
-		for fp.more() {
-			flag := fp.flag()
-			if flag == "-" || flag == "+" {
-				if flag == "-" {
-					// Bash turns off the -x and -v options; note that
-					// we don't support the -v option at all.
-					r.opts[optXTrace] = false
+		fp := flagParser{remaining: args, plus: true}
+		for {
+			if rest := fp.args(); fp.current == "" && len(rest) > 0 && (rest[0] == "-" || rest[0] == "+") {
+				fp.remaining = rest[1:]
+				if rest[0] == "+" {
+					continue // like Bash, a lone plus is ignored
 				}
-				if args := fp.args(); len(args) > 0 {
-					r.Params = args
+				// Like Bash, a lone dash ends the options and turns off
+				// the -x and -v options; note that we don't support -v.
+				r.opts[optXTrace] = false
+				if len(fp.remaining) == 0 {
+					fp.remaining = nil // keep the current parameters
 				}
-				return nil
+				break
 			}
+			if !fp.more() {
+				break
+			}
+			flag := fp.flag()
 			enable := flag[0] == '-'
 			if flag[1] != 'o' {
 				opt := r.posixOptByFlag(flag[1])
@@ -508,9 +747,11 @@ func CallHandler(f CallHandlerFunc) RunnerOption {
 // which replaces [DefaultExecHandler](2 * time.Second).
 //
 // Deprecated: use [ExecHandlers] instead, which allows chaining handlers more easily
-// like middleware functions.
+// like middleware functions. To replace the default handler like this option does,
+// use a middleware which returns f without calling "next".
 func ExecHandler(f ExecHandlerFunc) RunnerOption {
 	return func(r *Runner) error {
+		r.execHandlerIsDefault = false
 		r.execHandler = f
 		return nil
 	}
@@ -530,20 +771,21 @@ func ExecHandler(f ExecHandlerFunc) RunnerOption {
 // or it could print log lines before or after the call to "next".
 //
 // The last exec handler is always [DefaultExecHandler](2 * time.Second).
+// It only runs if every middleware calls "next", so a middleware which
+// never does replaces it, along with any middlewares after it.
 func ExecHandlers(middlewares ...func(next ExecHandlerFunc) ExecHandlerFunc) RunnerOption {
 	return func(r *Runner) error {
+		r.execHandlerIsDefault = false
 		r.execMiddlewares = append(r.execMiddlewares, middlewares...)
 		return nil
 	}
 }
 
-// TODO: consider porting the middleware API in [ExecHandlers] to [OpenHandler],
-// [ReadDirHandler2], and [StatHandler].
-
 // TODO(v4): now that [ExecHandlers] allows calling a next handler with changed
 // arguments, one of the two advantages of [CallHandler] is gone. The other is the
 // ability to work with builtins; if we make [ExecHandlers] work with builtins, we
-// could join both APIs.
+// could join both APIs. The handler must then be told what the command resolved to,
+// and [HandlerContext.Builtin] can be removed.
 
 // OpenHandler sets file open handler. See [OpenHandlerFunc] for more info.
 func OpenHandler(f OpenHandlerFunc) RunnerOption {
@@ -559,6 +801,8 @@ func OpenHandler(f OpenHandlerFunc) RunnerOption {
 func ReadDirHandler(f ReadDirHandlerFunc) RunnerOption {
 	return func(r *Runner) error {
 		r.readDirHandler = func(ctx context.Context, path string) ([]fs.DirEntry, error) {
+			// A custom handler may be arbitrarily slow, e.g. when globbing.
+			HandlerCtx(ctx).runner.reportBgStart(0)
 			infos, err := f(ctx, path)
 			if err != nil {
 				return nil, err
@@ -576,7 +820,11 @@ func ReadDirHandler(f ReadDirHandlerFunc) RunnerOption {
 // ReadDirHandler2 sets the read directory handler. See [ReadDirHandlerFunc2] for more info.
 func ReadDirHandler2(f ReadDirHandlerFunc2) RunnerOption {
 	return func(r *Runner) error {
-		r.readDirHandler = f
+		r.readDirHandler = func(ctx context.Context, path string) ([]fs.DirEntry, error) {
+			// A custom handler may be arbitrarily slow, e.g. when globbing.
+			HandlerCtx(ctx).runner.reportBgStart(0)
+			return f(ctx, path)
+		}
 		return nil
 	}
 }
@@ -593,6 +841,15 @@ func StatHandler(f StatHandlerFunc) RunnerOption {
 func AccessHandler(f AccessHandlerFunc) RunnerOption {
 	return func(r *Runner) error {
 		r.accessHandler = f
+		return nil
+	}
+}
+
+// ProcSubstHandler sets the process substitution handler.
+// See [ProcSubstHandlerFunc] for more info.
+func ProcSubstHandler(f ProcSubstHandlerFunc) RunnerOption {
+	return func(r *Runner) error {
+		r.procSubstHandler = f
 		return nil
 	}
 }
@@ -723,6 +980,11 @@ var bashOptsTable = [...]bashOpt{
 		supported:    true,
 	},
 	{
+		name:         "lastpipe",
+		defaultState: false,
+		supported:    true,
+	},
+	{
 		name:         "nocaseglob",
 		defaultState: false,
 		supported:    true,
@@ -789,7 +1051,6 @@ var bashOptsTable = [...]bashOpt{
 		name:         "interactive_comments",
 		defaultState: true,
 	},
-	{name: "lastpipe"},
 	{name: "lithist"},
 	{name: "localvar_inherit"},
 	{name: "localvar_unset"},
@@ -834,6 +1095,7 @@ const (
 	optExpandAliases
 	optExtGlob
 	optGlobStar
+	optLastPipe
 	optNoCaseGlob
 	optNullGlob
 )
@@ -845,10 +1107,16 @@ const (
 // multiple programs non-incrementally. Not calling Reset between each run will
 // mean that the shell state will be kept, including variables, options, and the
 // current directory.
+//
+// Background jobs keep running, like those of a shell which exited, but they
+// are no longer known to builtins such as jobs or kill. To stop or join them,
+// cancel the context given to [Runner.Run], or the one given to
+// [BackgroundContext], and call [Runner.WaitBackground].
 func (r *Runner) Reset() {
 	if !r.usedNew {
 		panic("use interp.New to construct a Runner")
 	}
+	r.closeKeptFiles()
 	if !r.didReset {
 		r.origDir = r.Dir
 		r.origParams = r.Params
@@ -879,14 +1147,21 @@ func (r *Runner) Reset() {
 	}
 	// reset the internal state
 	*r = Runner{
-		Env:            r.Env,
-		tempDir:        r.tempDir,
-		callHandler:    r.callHandler,
-		execHandler:    r.execHandler,
-		openHandler:    r.openHandler,
-		readDirHandler: r.readDirHandler,
-		statHandler:    r.statHandler,
-		accessHandler:  r.accessHandler,
+		Env:                  r.Env,
+		tempDir:              r.tempDir,
+		umask:                0o022,
+		callHandler:          r.callHandler,
+		execHandler:          r.execHandler,
+		execHandlerIsDefault: r.execHandlerIsDefault,
+		openHandler:          r.openHandler,
+		readDirHandler:       r.readDirHandler,
+		statHandler:          r.statHandler,
+		accessHandler:        r.accessHandler,
+		procSubstHandler:     r.procSubstHandler,
+		procSubsts:           r.procSubsts,
+		bgJobs:               r.bgJobs,
+		jobsCtx:              r.jobsCtx,
+		holds:                r.holds, // only set mid-statement, for a nested shell
 
 		// These can be set by functions like [Dir] or [Params], but
 		// builtins can overwrite them; reset the fields to whatever the
@@ -920,37 +1195,35 @@ func (r *Runner) Reset() {
 	} else {
 		clear(r.Vars)
 	}
-	// TODO(v4): Use the supplied Env directly if it implements enough methods.
+	// TODO(v4): let the caller supply the environment which the shell writes
+	// its global variables to, much like `source`, rather than always keeping
+	// them in an overlay. This requires redesigning how variables are stored
+	// and modified, as [expand.WriteEnviron.Set] is currently too overloaded
+	// for anyone but us to implement correctly.
 	r.writeEnv = &overlayEnviron{parent: r.Env}
 	if !r.writeEnv.Get("HOME").IsSet() {
 		home, _ := os.UserHomeDir()
 		r.setVarString("HOME", home)
 	}
-	if !r.writeEnv.Get("UID").IsSet() {
-		r.setVar("UID", expand.Variable{
-			Set:      true,
-			Kind:     expand.String,
-			ReadOnly: true,
-			Str:      strconv.Itoa(os.Getuid()),
-		})
+	for _, id := range []struct {
+		name string
+		fn   func() int
+	}{
+		{"UID", os.Getuid},
+		{"EUID", os.Geteuid},
+		{"GID", os.Getgid},
+	} {
+		if !r.writeEnv.Get(id.name).IsSet() {
+			r.setVar(id.name, expand.Variable{
+				Set:      true,
+				Kind:     expand.String,
+				ReadOnly: true,
+				Str:      strconv.Itoa(id.fn()),
+			})
+		}
 	}
-	if !r.writeEnv.Get("EUID").IsSet() {
-		r.setVar("EUID", expand.Variable{
-			Set:      true,
-			Kind:     expand.String,
-			ReadOnly: true,
-			Str:      strconv.Itoa(os.Geteuid()),
-		})
-	}
-	if !r.writeEnv.Get("GID").IsSet() {
-		r.setVar("GID", expand.Variable{
-			Set:      true,
-			Kind:     expand.String,
-			ReadOnly: true,
-			Str:      strconv.Itoa(os.Getgid()),
-		})
-	}
-	r.setVarString("PWD", r.Dir)
+	// Like Bash, always export PWD.
+	r.setVar("PWD", expand.Variable{Set: true, Exported: true, Kind: expand.String, Str: r.Dir})
 	r.setVarString("IFS", " \t\n")
 	r.setVarString("OPTIND", "1")
 
@@ -959,10 +1232,68 @@ func (r *Runner) Reset() {
 	r.didReset = true
 }
 
+// TODO(v4): replace ExitStatus with [ExitError]; see doc/plan-v4.md.
+
 // ExitStatus is a non-zero status code resulting from running a shell node.
 type ExitStatus uint8
 
 func (s ExitStatus) Error() string { return fmt.Sprintf("exit status %d", s) }
+
+// ExitError is an error which exits the entire shell when returned by an
+// [ExecHandlerFunc], rather than only failing the command at hand.
+// Use [Exit] or [Fatal] to create one.
+type ExitError struct {
+	status uint8
+	fatal  bool
+	err    error // the cause of a fatal exit, if any
+}
+
+// Exit returns an error which, when returned by an [ExecHandlerFunc],
+// exits the shell with the given status like the exit builtin,
+// which takes the status modulo 256.
+// Exit traps run as usual, and [Runner.Run] returns an [ExitStatus]
+// if the status is non-zero, or nil otherwise.
+// Inside a subshell or command substitution, only that subshell exits.
+func Exit(status int) error {
+	return &ExitError{status: uint8(status)}
+}
+
+// Fatal returns an error which, when returned by an [ExecHandlerFunc],
+// halts the shell like any other error would, but with the given exit status.
+// Exit traps run as usual, and [Runner.Run] returns the error,
+// which wraps err and an [ExitStatus]. The status is taken modulo 256
+// like the exit builtin, and a resulting zero is treated as 1,
+// as a fatal exit cannot succeed. err may be nil.
+func Fatal(status int, err error) error {
+	code := uint8(status)
+	if code == 0 {
+		code = 1
+	}
+	return &ExitError{status: code, fatal: true, err: err}
+}
+
+// Status returns the exit status which the shell exits with, from 0 to 255.
+func (e *ExitError) Status() int { return int(e.status) }
+
+func (e *ExitError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return ExitStatus(e.status).Error()
+}
+
+// Unwrap returns the cause given to [Fatal], if any,
+// followed by the [ExitStatus] if it is non-zero.
+func (e *ExitError) Unwrap() []error {
+	var errs []error
+	if e.err != nil {
+		errs = append(errs, e.err)
+	}
+	if e.status != 0 {
+		errs = append(errs, ExitStatus(e.status))
+	}
+	return errs
+}
 
 // NewExitStatus creates an error which contains the specified exit status code.
 //
@@ -995,6 +1326,10 @@ func IsExitStatus(err error) (status uint8, ok bool) {
 //
 // Calling Run on an entire [*File] implies an exit, meaning that an exit trap may
 // run.
+//
+// Run does not wait for background shells or process substitutions, which may
+// keep running after it returns, writing output and holding the files they
+// inherited open; see [Runner.WaitBackground].
 func (r *Runner) Run(ctx context.Context, node syntax.Node) error {
 	if !r.didReset {
 		r.Reset()
@@ -1005,11 +1340,15 @@ func (r *Runner) Run(ctx context.Context, node syntax.Node) error {
 	switch node := node.(type) {
 	case *syntax.File:
 		r.filename = node.Name
-		r.stmts(ctx, node.Stmts)
+		r.scriptStmts(ctx, node.Stmts)
 	case *syntax.Stmt:
 		r.stmt(ctx, node)
+		r.endDiscard()
 	case syntax.Command:
+		n := len(r.holds)
 		r.cmd(ctx, node)
+		r.releaseHolds(n) // a bare Command bypasses stmt
+		r.endDiscard()
 	default:
 		return fmt.Errorf("node can only be File, Stmt, or Command: %T", node)
 	}
@@ -1019,6 +1358,10 @@ func (r *Runner) Run(ctx context.Context, node syntax.Node) error {
 	// only exits the shell via the exit builtin, errexit, and so on.
 	if _, ok := node.(*syntax.File); ok || r.exit.exiting {
 		r.trapCallback(ctx, r.callbackExit, "exit")
+		if len(r.keptFiles) > 0 {
+			r.closeKeptFiles()
+			r.stdin, r.stdout, r.stderr = r.origStdin, r.origStdout, r.origStderr
+		}
 	}
 	maps.Insert(r.Vars, r.writeEnv.Each)
 	// Return the first of: a fatal error, a non-fatal handler error, or the exit code.
@@ -1046,10 +1389,40 @@ func (r *Runner) Exited() bool {
 	return r.exit.exiting
 }
 
+// unshareFuncs copies Funcs if they are shared with a parent shell.
+func (r *Runner) unshareFuncs() {
+	if r.sharedFuncs {
+		r.Funcs = maps.Clone(r.Funcs)
+		r.sharedFuncs = false
+	}
+}
+
+// unshareAlias copies alias if it is shared with a parent shell.
+func (r *Runner) unshareAlias() {
+	if r.sharedAlias {
+		r.alias = maps.Clone(r.alias)
+		r.sharedAlias = false
+	}
+}
+
+// WaitBackground waits for all background shells and process substitutions
+// started by this runner or its subshells. Unlike the wait builtin, it covers
+// jobs started by subshells such as `(cmd &)`, and it does not affect the exit
+// status. It does not cover processes left behind by external programs,
+// nor the jobs of copies made via [Runner.Subshell].
+//
+// Call it after [Runner.Run] returns. To stop the jobs rather than wait for
+// them to finish, cancel the context given to Run first, or the one given to
+// [BackgroundContext] if set.
+func (r *Runner) WaitBackground() {
+	r.bgJobs.Wait()
+}
+
 // Subshell makes a copy of the given [Runner], suitable for use concurrently
 // with the original. The copy will have the same environment, including
 // variables and functions, but they can all be modified without affecting the
-// original.
+// original. Resetting the copy via [Runner.Reset] returns it to the same
+// initial state that resetting the original would.
 //
 // Subshell is not safe to use concurrently with [Run]. Orchestrating this is
 // left up to the caller; no locking is performed.
@@ -1057,12 +1430,18 @@ func (r *Runner) Exited() bool {
 // To replace e.g. stdin/out/err, do [StdIO](r.stdin, r.stdout, r.stderr)(r) on
 // the copy.
 func (r *Runner) Subshell() *Runner {
-	return r.subshell(true)
+	r2 := r.subshell(true)
+	r2.bgJobs = new(sync.WaitGroup)
+	r2.holds = nil // no statement is in progress, and a copy never releases
+	return r2
 }
 
-// subshell is like [Runner.subshell], but allows skipping some allocations and copies
+// subshell is like [Runner.Subshell], but allows skipping some allocations and copies
 // when creating subshells which will not be used concurrently with the parent shell.
-// TODO(v4): we should expose this, e.g. SubshellForeground and SubshellBackground.
+// A subshell which may outlive the current statement must use [Runner.bgSubshell].
+// TODO(v4): rename Subshell to Clone, making its deep copy explicit and
+// leaving room for exposing this cheaper variant under a name of its own,
+// if a use case for it ever appears.
 func (r *Runner) subshell(background bool) *Runner {
 	if !r.didReset {
 		r.Reset()
@@ -1070,31 +1449,61 @@ func (r *Runner) subshell(background bool) *Runner {
 	// Keep in sync with the Runner type. Manually copy fields, to not copy
 	// sensitive ones like [errgroup.Group], and to do deep copies of slices.
 	r2 := &Runner{
-		Dir:            r.Dir,
-		tempDir:        r.tempDir,
-		Params:         r.Params,
-		callHandler:    r.callHandler,
-		execHandler:    r.execHandler,
-		openHandler:    r.openHandler,
-		readDirHandler: r.readDirHandler,
-		statHandler:    r.statHandler,
-		accessHandler:  r.accessHandler,
-		stdin:          r.stdin,
-		stdout:         r.stdout,
-		stderr:         r.stderr,
-		filename:       r.filename,
-		opts:           r.opts,
-		usedNew:        r.usedNew,
-		exit:           r.exit,
-		lastExit:       r.lastExit,
+		Env:                  r.Env,
+		Dir:                  r.Dir,
+		tempDir:              r.tempDir,
+		umask:                r.umask,
+		Params:               r.Params,
+		callHandler:          r.callHandler,
+		execHandler:          r.execHandler,
+		execHandlerIsDefault: r.execHandlerIsDefault,
+		openHandler:          r.openHandler,
+		readDirHandler:       r.readDirHandler,
+		statHandler:          r.statHandler,
+		accessHandler:        r.accessHandler,
+		procSubstHandler:     r.procSubstHandler,
+		procSubsts:           r.procSubsts,
+		bgJobs:               r.bgJobs,
+		jobsCtx:              r.jobsCtx,
+		stdin:                r.stdin,
+		stdout:               r.stdout,
+		stderr:               r.stderr,
+		filename:             r.filename,
+		inFunc:               r.inFunc,
+		inSource:             r.inSource,
+		opts:                 r.opts,
+		usedNew:              r.usedNew,
+		exit:                 r.exit,
+		lastExit:             r.lastExit,
+		callDepth:            r.callDepth,
+		evalDepth:            r.evalDepth,
+		stmtDepth:            r.stmtDepth,
+		holds:                r.inheritedHolds(),
+		cmdSubst:             r.cmdSubst,
 
-		origStdout: r.origStdout, // used for process substitutions
+		// Used by Reset, by Run after redirections by the exec builtin,
+		// and by process substitutions.
+		origDir:    r.origDir,
+		origParams: r.origParams,
+		origOpts:   r.origOpts,
+		origStdin:  r.origStdin,
+		origStdout: r.origStdout,
+		origStderr: r.origStderr,
 	}
-	r2.writeEnv = newOverlayEnviron(r.writeEnv, background)
-	// Funcs are copied, since they might be modified.
-	r2.Funcs = maps.Clone(r.Funcs)
+	// Variables, funcs, and aliases might be modified. A subshell which
+	// does not run alongside the parent shell only copies them once it
+	// first modifies them.
+	r2.Funcs, r2.alias = r.Funcs, r.alias
+	r2.sharedFuncs, r2.sharedAlias = true, true
+	if background {
+		r2.writeEnv = r.writeEnv.clone()
+		r2.unshareFuncs()
+		r2.unshareAlias()
+	} else {
+		r2.writeEnv = r.writeEnv.share()
+	}
+	r2.disabledBuiltins = maps.Clone(r.disabledBuiltins)
 	r2.Vars = make(map[string]expand.Variable)
-	r2.alias = maps.Clone(r.alias)
 
 	r2.dirStack = append(r2.dirBootstrap[:0], r.dirStack...)
 	r2.fillExpandConfig(r.ectx)
