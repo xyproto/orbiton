@@ -368,7 +368,7 @@ func main() {
 		stdinFilename = !argsGiven || (len(args) == 1 && (args[0] == "-" || args[0] == "/dev/stdin"))
 		osudoMode     = editorExecutable == "osudo" || editorExecutable == "visudo"
 		gameMode      = firstLetterOfExecutable == 'f' || firstLetterOfExecutable == 'g'
-		buildMode     = editorExecutable == "obuild"
+		buildMode     = editorExecutable == "build"
 		err           error
 	)
 
@@ -381,7 +381,7 @@ func main() {
 		return
 	}
 
-	// Behave like if the "-b" flag was given if the executable name was "obuild"
+	// Behave like if the "-b" flag was given if the executable name was "build"
 	if buildMode {
 		buildFlag = true
 		slay.ProgName = editorExecutable
@@ -392,7 +392,7 @@ func main() {
 		buildFlag = true
 	}
 
-	// If -b was given (or obuild), try language-specific builds first (Go,
+	// If -b was given (or the executable is named build), try language-specific builds first (Go,
 	// Rust, Zig, etc. based on marker files in the cwd), then fall back to
 	// slay for C/C++ projects.
 	if buildFlag {
@@ -405,7 +405,7 @@ func main() {
 			commandName = "obuild"
 		}
 		// Only attempt auto-detected non-C/C++ builds when no explicit
-		// subcommand was passed (i.e. plain `o -b` / `obuild`). When the
+		// subcommand was passed (i.e. plain `o -b` / `build`). When the
 		// user typed something like `o -b clean` they want slay.
 		if !helpFlag && (len(obuildArgs) == 0 || obuildArgs[0] == "build") {
 			if attempted, err := tryAutoBuild(); attempted {
