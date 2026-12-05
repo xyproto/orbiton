@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/mattn/go-runewidth"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -344,6 +345,30 @@ func (e *Editor) Run() (string, bool, error) {
 	return "", false, err
 }
 
+// fitOutputLines expands tabs and trims the given lines so that they fit within width columns and height rows,
+// keeping the last lines and marking the cut with "[...]"
+func fitOutputLines(lines []string, width, height int) []string {
+	if width < 1 || height < 1 {
+		return nil
+	}
+	fitted := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.ReplaceAll(line, "\t", "    ")
+		if runewidth.StringWidth(line) > width {
+			line = runewidth.Truncate(line, width, "…")
+		}
+		fitted = append(fitted, line)
+	}
+	if len(fitted) > height {
+		keep := height - 1
+		if keep < 1 {
+			return fitted[len(fitted)-height:]
+		}
+		fitted = append([]string{"[...]"}, fitted[len(fitted)-keep:]...)
+	}
+	return fitted
+}
+
 // DrawOutput will draw a pane with the 5 last lines of the given output
 func (e *Editor) DrawOutput(c *vt.Canvas, maxLines int, title, collectedOutput string, backgroundColor vt.AttributeColor, repositionCursorAfterDrawing, rightHandSide bool) {
 	e.waitWithRedrawing.Store(true)
@@ -393,6 +418,7 @@ func (e *Editor) DrawOutput(c *vt.Canvas, maxLines int, title, collectedOutput s
 	// Then create a list box
 	listBox := NewBox()
 	listBox.FillWithMargins(lowerBox, 1, 2)
+	lines = fitOutputLines(lines, listBox.W, listBox.H)
 
 	// Get the current theme for the stdout box
 	bt := e.NewBoxTheme()
