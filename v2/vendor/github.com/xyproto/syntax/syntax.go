@@ -358,7 +358,7 @@ func AdjustKeywords(m mode.Mode) {
 	default:
 		addKws := []string{"elif", "endif", "ifeq", "ifneq"}
 		if m == mode.Brim {
-			addKws = append(addKws, brimExtraWords...)
+			addKws = append(addKws, brimWords...)
 		}
 		delKws := []string{"build", "done", "package", "require", "set", "super", "type", "when"}
 		AddAndRemoveKeywords(addKws, delKws)
