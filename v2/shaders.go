@@ -129,7 +129,7 @@ func hasGLSLContent(inner string) bool {
 
 // canHaveShaderStrings reports whether the given mode is one where shader code may be embedded in strings.
 func canHaveShaderStrings(m mode.Mode) bool {
-	return m == mode.Arduino || m == mode.C || m == mode.Cpp || m == mode.ObjC || m == mode.Go ||
+	return m == mode.Arduino || m == mode.Brim || m == mode.C || m == mode.Cpp || m == mode.ObjC || m == mode.Go ||
 		m == mode.ObjectPascal || m == mode.Zig || m == mode.Rust || m == mode.Odin
 }
 

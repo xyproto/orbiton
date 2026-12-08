@@ -74,7 +74,7 @@ func (e *Editor) LooksLikeFunctionDef(line, funcPrefix string) bool {
 	case mode.Kotlin:
 		return kotlinsig.Is(trimmedLine)
 	// C-like languages use specialized function detection
-	case mode.Arduino, mode.C, mode.Cpp, mode.D, mode.Dart, mode.Hare, mode.Jakt, mode.JavaScript, mode.ObjC, mode.Scala, mode.Shader, mode.TypeScript, mode.Zig:
+	case mode.Arduino, mode.Brim, mode.C, mode.Cpp, mode.D, mode.Dart, mode.Hare, mode.Jakt, mode.JavaScript, mode.ObjC, mode.Scala, mode.Shader, mode.TypeScript, mode.Zig:
 		return e.cLooksLikeFunctionDef(line) && !strings.Contains(line, "=")
 	case mode.Make:
 		if !strings.HasPrefix(trimmedLine, " ") && !strings.HasPrefix(trimmedLine, "\t") && strings.Count(trimmedLine, ":") == 1 {
@@ -240,7 +240,7 @@ func (e *Editor) FunctionName(line string) string {
 // isBraceBasedLanguage returns true if the language uses braces to delimit function bodies
 func (e *Editor) isBraceBasedLanguage() bool {
 	switch e.mode {
-	case mode.Arduino, mode.C, mode.C3, mode.Cpp, mode.CS, mode.CSS, mode.D, mode.Dart,
+	case mode.Arduino, mode.Brim, mode.C, mode.C3, mode.Cpp, mode.CS, mode.CSS, mode.D, mode.Dart,
 		mode.Gleam, mode.Go, mode.Hare, mode.Haxe, mode.Jakt, mode.Java, mode.JavaScript, mode.JSON,
 		mode.Kotlin, mode.Mojo, mode.ObjC, mode.Rust, mode.Scala, mode.Shader,
 		mode.Swift, mode.TypeScript, mode.V, mode.Zig:

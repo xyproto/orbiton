@@ -129,7 +129,7 @@ func (e *Editor) isFunctionLine(line string) bool {
 		return strings.HasPrefix(trimmed, "func ")
 	case mode.Python, mode.Mojo:
 		return strings.HasPrefix(trimmed, "def ") || strings.HasPrefix(trimmed, "async def ") || strings.HasPrefix(trimmed, "class ")
-	case mode.C, mode.Cpp, mode.ObjC:
+	case mode.Brim, mode.C, mode.Cpp, mode.ObjC:
 		// Non-indented lines containing '(' and ending with '{' or ')' are likely function defs
 		if len(line) > 0 && (line[0] == ' ' || line[0] == '\t') {
 			return false

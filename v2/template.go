@@ -55,6 +55,11 @@ func GetTemplatePrograms() TemplatePrograms {
 				5,
 				16,
 			},
+			mode.Brim: {
+				"int main()\n{\n\tprintln(\"Hello, World!\");\n\treturn 0;\n}\n",
+				3,
+				9,
+			},
 			mode.C: {
 				"#include <stdio.h>\n#include <stdlib.h>\n\nint main(int argc, char* argv[])\n{\n\tprintf(\"%s\\n\", \"Hello, World!\");\n\treturn EXIT_SUCCESS;\n}\n",
 				3,

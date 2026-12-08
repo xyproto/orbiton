@@ -13,6 +13,8 @@ func cLikeness(m mode.Mode) float64 {
 	switch m {
 	case mode.C:
 		return 1.0 // Pure C
+	case mode.Brim:
+		return 0.99 // Pure C + extensions
 	case mode.Cpp:
 		return 0.9 // C++ is very close to C
 	case mode.Arduino:

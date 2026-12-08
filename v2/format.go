@@ -41,9 +41,9 @@ func (e *Editor) InstallMissingTools() {
 func (e *Editor) GetFormatMap() FormatMap {
 	if formatMap == nil {
 		formatMap = FormatMap{
-			mode.Cpp:        exec.Command("clang-format", "-fallback-style=WebKit", "-style=file", "-i", "--"),
+			mode.Brim:       exec.Command("clang-format", "-fallback-style=WebKit", "-style=file", "-i", "--"),
 			mode.C:          exec.Command("clang-format", "-fallback-style=WebKit", "-style=file", "-i", "--"),
-			mode.ObjC:       exec.Command("clang-format", "-fallback-style=WebKit", "-style=file", "-i", "--"),
+			mode.Cpp:        exec.Command("clang-format", "-fallback-style=WebKit", "-style=file", "-i", "--"),
 			mode.CS:         exec.Command("astyle", "--mode=cs"),
 			mode.Crystal:    exec.Command("crystal", "tool", "format"),
 			mode.CSS:        exec.Command("prettier", "--tab-width", "2", "-w"),
@@ -58,6 +58,7 @@ func (e *Editor) GetFormatMap() FormatMap {
 			mode.Kotlin:     exec.Command("ktlint", "-F"),
 			mode.Lua:        exec.Command("stylua"),
 			mode.Nix:        exec.Command("nixfmt"),
+			mode.ObjC:       exec.Command("clang-format", "-fallback-style=WebKit", "-style=file", "-i", "--"),
 			mode.OCaml:      exec.Command("ocamlformat"),
 			mode.Odin:       exec.Command("odinfmt", "-w"),
 			mode.Perl:       exec.Command("/usr/bin/vendor_perl/perltidy", "-se", "-b", "-i=2", "-ole=unix", "-bt=2", "-pt=2", "-sbt=2", "-ce"),

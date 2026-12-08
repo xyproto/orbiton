@@ -26,7 +26,7 @@ import (
 
 // needsWorkspaceSetup checks if the mode needs special LSP handling
 func needsWorkspaceSetup(m mode.Mode) bool {
-	return m == mode.Rust || m == mode.C || m == mode.Cpp || m == mode.Gleam
+	return m == mode.Brim || m == mode.C || m == mode.Cpp || m == mode.Gleam || m == mode.Rust
 }
 
 // slowToWarmUp checks if the language server may need a few seconds before it
@@ -64,7 +64,7 @@ var errLSPStillStarting = errors.New("still starting")
 // needsReadinessCheck returns true for language servers that accept the initialize request
 // long before they can answer other requests
 func needsReadinessCheck(m mode.Mode) bool {
-	return m == mode.Rust || m == mode.C || m == mode.Cpp
+	return m == mode.Brim || m == mode.C || m == mode.Cpp || m == mode.Rust
 }
 
 // checkReady returns true if the language server answers requests, and remembers it
@@ -304,6 +304,13 @@ var lspConfigs = map[mode.Mode]LSPConfig{
 		LanguageID:      "rust",
 		RootMarkerFiles: []string{"Cargo.toml", "Cargo.lock", "rust-project.json"},
 		FileExtensions:  []string{".rs"},
+	},
+	mode.Brim: {
+		Command:         "clangd",
+		Args:            []string{"--background-index"},
+		LanguageID:      "c",
+		RootMarkerFiles: []string{"compile_commands.json", ".clangd", "CMakeLists.txt", "Makefile"},
+		FileExtensions:  []string{".b", ".c", ".h"},
 	},
 	mode.C: {
 		Command:         "clangd",
@@ -1122,36 +1129,30 @@ func ensureCWorkspace(workspaceRoot, filePath string, languageID string) (string
 	for {
 		compileCommandsPath := filepath.Join(dir, "compile_commands.json")
 		if _, err := os.Stat(compileCommandsPath); err == nil {
-			// Found compile_commands.json - use this as the workspace
+			// Use this as the workspace
 			return dir, filePath
 		}
-
 		parent := filepath.Dir(dir)
 		if parent == dir || parent == "." || parent == "/" {
 			break
 		}
 		dir = parent
 	}
-
 	// create a temporary workspace with compile_commands.json
 	lspMutex.Lock()
 	if tempDir, exists := lspTempDirs[filePath]; exists {
 		lspMutex.Unlock()
-
 		targetPath := filepath.Join(tempDir, filepath.Base(filePath))
 		if content, readErr := os.ReadFile(filePath); readErr == nil {
 			os.WriteFile(targetPath, content, 0644)
 		}
-
 		return tempDir, targetPath
 	}
 	lspMutex.Unlock()
-
 	tempDir, err := os.MkdirTemp("", "orbiton-clangd-*")
 	if err != nil {
 		return workspaceRoot, filePath
 	}
-
 	targetPath := filepath.Join(tempDir, filepath.Base(filePath))
 	if content, readErr := os.ReadFile(filePath); readErr == nil {
 		if writeErr := os.WriteFile(targetPath, content, 0644); writeErr != nil {
@@ -1162,7 +1163,6 @@ func ensureCWorkspace(workspaceRoot, filePath string, languageID string) (string
 		os.RemoveAll(tempDir)
 		return workspaceRoot, filePath
 	}
-
 	compileCommandsPath := filepath.Join(tempDir, "compile_commands.json")
 	compiler := "clang"
 	standard := "-std=c11"
@@ -1170,9 +1170,7 @@ func ensureCWorkspace(workspaceRoot, filePath string, languageID string) (string
 		compiler = "clang++"
 		standard = "-std=c++17"
 	}
-
 	absTargetPath, _ := filepath.Abs(targetPath)
-
 	compileCommands := []map[string]any{
 		{
 			"directory": tempDir,
@@ -1180,19 +1178,16 @@ func ensureCWorkspace(workspaceRoot, filePath string, languageID string) (string
 			"file":      absTargetPath,
 		},
 	}
-
 	compileCommandsJSON, _ := json.MarshalIndent(compileCommands, "", "  ")
 	if err := os.WriteFile(compileCommandsPath, compileCommandsJSON, 0644); err != nil {
 		os.RemoveAll(tempDir)
 		return workspaceRoot, filePath
 	}
-
 	// track the mapping
 	lspMutex.Lock()
 	lspFileMapping[filePath] = targetPath
 	lspTempDirs[filePath] = tempDir
 	lspMutex.Unlock()
-
 	return tempDir, targetPath
 }
 
@@ -1497,7 +1492,7 @@ func (e *Editor) GetLSPCompletions() ([]LSPCompletionItem, error) {
 	if e.mode == mode.Rust && !hasCargoToml(workspaceRoot) {
 		linkedProjects = []any{rustProjectForFile(filepath.Base(absPath))}
 		workspaceRoot = filepath.Dir(absPath)
-	} else if e.mode == mode.C || e.mode == mode.Cpp {
+	} else if e.mode == mode.Brim || e.mode == mode.C || e.mode == mode.Cpp {
 		workspaceRoot, lspFilePath = ensureCWorkspace(workspaceRoot, absPath, config.LanguageID)
 	} else if e.mode == mode.Gleam && !hasGleamToml(workspaceRoot) {
 		workspaceRoot, lspFilePath = ensureGleamWorkspace(absPath)
@@ -1662,7 +1657,7 @@ func (e *Editor) handleLSPCompletion(c *vt.Canvas, status *StatusBar, tty *vt.TT
 	if e.mode == mode.Rust && !hasCargoToml(workspaceRoot) {
 		linkedProjects = []any{rustProjectForFile(filepath.Base(absPath))}
 		workspaceRoot = filepath.Dir(absPath)
-	} else if e.mode == mode.C || e.mode == mode.Cpp {
+	} else if e.mode == mode.Brim || e.mode == mode.C || e.mode == mode.Cpp {
 		workspaceRoot, lspFilePath = ensureCWorkspace(workspaceRoot, absPath, config.LanguageID)
 	} else if e.mode == mode.Gleam && !hasGleamToml(workspaceRoot) {
 		workspaceRoot, lspFilePath = ensureGleamWorkspace(absPath)
@@ -1887,7 +1882,7 @@ func (e *Editor) handleLSPCompletion(c *vt.Canvas, status *StatusBar, tty *vt.TT
 		labelLen := len(item.Label)
 
 		// for C/C++/Python, measure only the function name part
-		if (e.mode == mode.C || e.mode == mode.Cpp || e.mode == mode.Python) && strings.Contains(item.Label, "(") {
+		if (e.mode == mode.Brim || e.mode == mode.C || e.mode == mode.Cpp || e.mode == mode.Python) && strings.Contains(item.Label, "(") {
 			trimmedLabel := strings.TrimSpace(item.Label)
 			if parenIdx := strings.Index(trimmedLabel, "("); parenIdx > 0 {
 				labelLen = len(trimmedLabel[:parenIdx])
@@ -1905,7 +1900,7 @@ func (e *Editor) handleLSPCompletion(c *vt.Canvas, status *StatusBar, tty *vt.TT
 		label := item.Label
 
 		// special formatting for C/C++/Python functions
-		if (e.mode == mode.C || e.mode == mode.Cpp || e.mode == mode.Python) && strings.Contains(label, "(") {
+		if (e.mode == mode.Brim || e.mode == mode.C || e.mode == mode.Cpp || e.mode == mode.Python) && strings.Contains(label, "(") {
 			// Extract function name and parameters
 			// Label format from clangd/pylsp: " printf(const char *restrict format, ...)" or "print(values, sep, end, file, flush)"
 			trimmedLabel := strings.TrimSpace(label)
@@ -1959,7 +1954,7 @@ func (e *Editor) handleLSPCompletion(c *vt.Canvas, status *StatusBar, tty *vt.TT
 	insertText = stripLSPSnippetPlaceholders(insertText)
 
 	addParens := ""
-	if (e.mode == mode.C || e.mode == mode.Cpp || e.mode == mode.Python) && strings.Contains(items[choice].Label, "(") {
+	if (e.mode == mode.Brim || e.mode == mode.C || e.mode == mode.Cpp || e.mode == mode.Python) && strings.Contains(items[choice].Label, "(") {
 		trimmedLabel := strings.TrimSpace(items[choice].Label)
 		if startIdx := strings.Index(trimmedLabel, "("); startIdx >= 0 {
 			if endIdx := strings.LastIndex(trimmedLabel, ")"); endIdx > startIdx {
@@ -1995,7 +1990,7 @@ func (e *Editor) handleLSPCompletion(c *vt.Canvas, status *StatusBar, tty *vt.TT
 	// clangd may return Kind=Text with a leading space in the Label for C/C++ functions
 	// but not for variables like std::cout, so skip qualified names (lines containing ::)
 	// and skip struct/union member access (lines where the prefix follows "." or "->")
-	if addParens == "" && (e.mode == mode.C || e.mode == mode.Cpp) && items[choice].Kind <= lspKindText && strings.HasPrefix(items[choice].Label, " ") && !strings.Contains(currentLine, "::") && !isMemberAccess(currentLine) {
+	if addParens == "" && (e.mode == mode.Brim || e.mode == mode.C || e.mode == mode.Cpp) && items[choice].Kind <= lspKindText && strings.HasPrefix(items[choice].Label, " ") && !strings.Contains(currentLine, "::") && !isMemberAccess(currentLine) {
 		addParens = "("
 	}
 
@@ -2017,7 +2012,7 @@ func (e *Editor) handleLSPCompletion(c *vt.Canvas, status *StatusBar, tty *vt.TT
 	// For C/C++, don't add parens for qualified completions (e.g. std::cout)
 	// or struct/union member access (foo.bar, foo->bar), unless the Kind
 	// explicitly indicates a callable
-	if addParens != "" && (e.mode == mode.C || e.mode == mode.Cpp) && (strings.Contains(currentLine, "::") || isMemberAccess(currentLine)) {
+	if addParens != "" && (e.mode == mode.Brim || e.mode == mode.C || e.mode == mode.Cpp) && (strings.Contains(currentLine, "::") || isMemberAccess(currentLine)) {
 		kind := items[choice].Kind
 		if kind != lspKindMethod && kind != lspKindFunction && kind != lspKindConstructor {
 			addParens = ""

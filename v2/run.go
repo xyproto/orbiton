@@ -174,7 +174,7 @@ func (e *Editor) Run() (string, bool, error) {
 		} else {
 			cmd = exec.Command("lua", sourceFilename)
 		}
-	case mode.C, mode.Cpp:
+	case mode.Brim, mode.C, mode.Cpp:
 		emulator = true
 		if rom := builtROM(sourceDir, ".gba"); rom != "" {
 			if cmd = slay.GBAEmulatorCommand(rom); cmd == nil {

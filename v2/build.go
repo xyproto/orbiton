@@ -398,7 +398,6 @@ func (e *Editor) GenerateBuildCommand(c *vt.Canvas, tty *vt.TTY, filename string
 		return cmd, func() (bool, string) {
 			return files.IsFile(filepath.Join(sourceDir, jarFilename)), jarFilename
 		}, nil
-
 	case mode.Scala:
 		if files.IsFile(filepath.Join(sourceDir, "build.sbt")) && files.WhichCached("sbt") != "" && files.FileHas(filepath.Join(sourceDir, "build.sbt"), "ScalaNative") {
 			cmd = exec.Command("sbt", "nativeLink")
@@ -892,7 +891,7 @@ func (e *Editor) BuildOrExport(tty *vt.TTY, c *vt.Canvas, status *StatusBar) (st
 	)
 
 	// Use slay for C and C++ builds, and for assembly that slay can build (like 6502 and 65816 assembly for ca65)
-	if e.mode == mode.C || e.mode == mode.Cpp || e.slayAssembly(sourceDir) {
+	if e.mode == mode.Brim || e.mode == mode.C || e.mode == mode.Cpp || e.slayAssembly(sourceDir) {
 		if e.mode == mode.Cpp && files.IsFile("BUILD.bazel") && files.WhichCached("bazel") != "" {
 			goto cmdBuild // Bazel projects use the command-based flow
 		}

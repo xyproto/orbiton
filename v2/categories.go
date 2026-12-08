@@ -8,23 +8,24 @@ import (
 
 // cLikeFunction checks if the given mode is a language with C-like function definitions
 func cLikeFunction(m mode.Mode) bool {
-	return m == mode.Arduino || m == mode.C || m == mode.CS || m == mode.Cpp || m == mode.D || m == mode.Dart || m == mode.Hare || m == mode.Jakt || m == mode.JavaScript || m == mode.ObjC || m == mode.Scala || m == mode.Shader || m == mode.TypeScript || m == mode.Zig
+	return m == mode.Arduino || m == mode.Brim || m == mode.C || m == mode.CS || m == mode.Cpp || m == mode.D || m == mode.Dart || m == mode.Hare || m == mode.Jakt || m == mode.JavaScript || m == mode.ObjC || m == mode.Scala || m == mode.Shader || m == mode.TypeScript || m == mode.Zig
 }
 
 // cLikeFor checks if the given mode is a language with C-like for expressions
 func cLikeFor(m mode.Mode) bool {
-	return m == mode.Arduino || m == mode.Beef || m == mode.C || m == mode.Cpp || m == mode.ObjC || m == mode.Shader || m == mode.Zig || m == mode.Java || m == mode.JavaScript || m == mode.Kotlin || m == mode.TypeScript || m == mode.D || m == mode.Dart || m == mode.Hare || m == mode.Jakt || m == mode.Scala
+	return m == mode.Arduino || m == mode.Beef || m == mode.Brim || m == mode.C || m == mode.Cpp || m == mode.ObjC || m == mode.Shader || m == mode.Zig || m == mode.Java || m == mode.JavaScript || m == mode.Kotlin || m == mode.TypeScript || m == mode.D || m == mode.Dart || m == mode.Hare || m == mode.Jakt || m == mode.Scala
 }
 
 // cLikeSwitch checks if the given mode is a language with C-like switch/case expressions
 func cLikeSwitch(m mode.Mode) bool {
-	return m == mode.Arduino || m == mode.Beef || m == mode.C || m == mode.Cpp || m == mode.ObjC || m == mode.Shader || m == mode.Go || m == mode.Java || m == mode.JavaScript || m == mode.Kotlin || m == mode.TypeScript || m == mode.D || m == mode.Dart || m == mode.Hare || m == mode.Jakt || m == mode.Scala
+	return m == mode.Arduino || m == mode.Beef || m == mode.Brim || m == mode.C || m == mode.Cpp || m == mode.ObjC || m == mode.Shader || m == mode.Go || m == mode.Java || m == mode.JavaScript || m == mode.Kotlin || m == mode.TypeScript || m == mode.D || m == mode.Dart || m == mode.Hare || m == mode.Jakt || m == mode.Scala
 }
 
 // ProgrammingLanguage returns true if the current mode appears to be a programming language and not a document, configuration format or similar
 func ProgrammingLanguage(m mode.Mode) bool {
 	// TODO: Update this, and the NoSmartIndentation. Make sure all languages are covered.
 	switch m {
+	// A list of "not programming" languages
 	case mode.AIDL, mode.ASCIIDoc, mode.Amber, mode.Bazel, mode.Blank, mode.Config, mode.CSV, mode.Dhall, mode.Email, mode.FSTAB, mode.Git, mode.GoAssembly, mode.HCL, mode.HIDL, mode.HTML, mode.Ini, mode.JSON, mode.Log, mode.M4, mode.ManPage, mode.Markdown, mode.Nmap, mode.Nroff, mode.Pkl, mode.PolicyLanguage, mode.Protobuf, mode.ReStructured, mode.SCDoc, mode.SQL, mode.Text, mode.TOML, mode.VersionChecker, mode.WGSL, mode.XML, mode.YAML:
 		return false
 	}
@@ -83,7 +84,7 @@ func (e *Editor) UsingGDBMightWork() bool {
 	case mode.Zig:
 		// Could maybe have worked, but it didn't
 		return false
-	case mode.Ada, mode.Agda, mode.Algol68, mode.Assembly, mode.Battlestar, mode.Cpp, mode.Crystal, mode.D, mode.Go, mode.GoAssembly, mode.Haskell, mode.Nim, mode.Mojo, mode.ObjC, mode.OCaml, mode.ObjectPascal, mode.Odin, mode.StandardML, mode.V:
+	case mode.Ada, mode.Agda, mode.Algol68, mode.Assembly, mode.Battlestar, mode.Brim, mode.Cpp, mode.Crystal, mode.D, mode.Go, mode.GoAssembly, mode.Haskell, mode.Nim, mode.Mojo, mode.ObjC, mode.OCaml, mode.ObjectPascal, mode.Odin, mode.StandardML, mode.V:
 		// Maybe, but needs testing!
 		return true
 	case mode.C, mode.Rust:

@@ -623,7 +623,7 @@ func (e *Editor) WriteLines(c *vt.Canvas, fromline, toline LineIndex, cx, cy uin
 					case (e.mode == mode.Nim || e.mode == mode.Mojo || e.mode == mode.Python || e.mode == mode.Starlark) && q.startedMultiLineString:
 						// Python docstring
 						coloredString = unEscapeFunction(e.MultiLineString.Get(line))
-					case (e.mode == mode.Arduino || e.mode == mode.C || e.mode == mode.Cpp || e.mode == mode.ObjC || e.mode == mode.Shader || e.mode == mode.Make || e.mode == mode.Just) && !q.multiLineComment && (strings.HasPrefix(trimmedLine, "#if") || strings.HasPrefix(trimmedLine, "#else") || strings.HasPrefix(trimmedLine, "#elseif") || strings.HasPrefix(trimmedLine, "#endif") || strings.HasPrefix(trimmedLine, "#elif") || strings.HasPrefix(trimmedLine, "#define") || strings.HasPrefix(trimmedLine, "#pragma")):
+					case (e.mode == mode.Arduino || e.mode == mode.Brim || e.mode == mode.C || e.mode == mode.Cpp || e.mode == mode.ObjC || e.mode == mode.Shader || e.mode == mode.Make || e.mode == mode.Just) && !q.multiLineComment && (strings.HasPrefix(trimmedLine, "#if") || strings.HasPrefix(trimmedLine, "#else") || strings.HasPrefix(trimmedLine, "#elseif") || strings.HasPrefix(trimmedLine, "#endif") || strings.HasPrefix(trimmedLine, "#elif") || strings.HasPrefix(trimmedLine, "#define") || strings.HasPrefix(trimmedLine, "#pragma")):
 						coloredString = unEscapeFunction(e.MultiLineString.Get(line))
 					case !isShell(e.mode) && e.mode != mode.Docker && e.mode != mode.Make && e.mode != mode.Just && !strings.HasPrefix(trimmedLine, singleLineCommentMarker) && strings.HasSuffix(trimmedLine, "*/") && !strings.Contains(trimmedLine, "/*"):
 						coloredString = unEscapeFunction(e.MultiLineComment.Get(line))
@@ -1020,7 +1020,7 @@ func (e *Editor) ArrowReplace(s string) string {
 }
 
 func (e *Editor) arrowColorNames() (string, string) {
-	if e.mode == mode.Arduino || e.mode == mode.C || e.mode == mode.Cpp || e.mode == mode.ObjC || e.mode == mode.Shader {
+	if e.mode == mode.Arduino || e.mode == mode.Brim || e.mode == mode.C || e.mode == mode.Cpp || e.mode == mode.ObjC || e.mode == mode.Shader {
 		return e.cArrowColorNames()
 	}
 	return e.Star, syntax.DefaultTextConfig.Protected
@@ -1038,7 +1038,7 @@ func (e *Editor) cArrowColorNames() (string, string) {
 
 func (e *Editor) ternaryAccentMode() bool {
 	switch e.mode {
-	case mode.Arduino, mode.C, mode.Cpp, mode.ObjC, mode.Shader,
+	case mode.Arduino, mode.Brim, mode.C, mode.Cpp, mode.ObjC, mode.Shader,
 		mode.C3, mode.CS, mode.Crystal, mode.D, mode.Dart, mode.Haxe,
 		mode.Java, mode.JavaScript, mode.TypeScript, mode.PHP, mode.Perl,
 		mode.Ruby, mode.Swift, mode.V:
