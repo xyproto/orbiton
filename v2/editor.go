@@ -225,7 +225,7 @@ func (e *Editor) Copy(withLines bool) *Editor {
 	e2.highlightCurrentLine = e.highlightCurrentLine
 	e2.highlightCurrentText = e.highlightCurrentText
 	e2.fastInputMode = e.fastInputMode
-	e2.pasteMode = e.pasteMode
+	e2.pasteMode = false
 	e2.nanoMode.Store(e.nanoMode.Load())
 	e2.changed.Store(e.changed.Load())
 	e2.redraw.Store(e.redraw.Load())
