@@ -490,6 +490,15 @@ func (e *Editor) GenerateBuildCommand(c *vt.Canvas, tty *vt.TTY, filename string
 			executableFirstName := filepath.Base(sourceFilenameWithoutExt)
 			return files.IsFile(filepath.Join(sourceDir, executableFirstName)), executableFirstName
 		}, nil
+	case mode.Brim:
+		cmd = exec.Command("brim", "-o", exeFilename, sourceFilename)
+		if e.debugMode {
+			cmd.Args = append(cmd.Args[:1], append([]string{"-g", "-b"}, cmd.Args[1:]...)...)
+		}
+		cmd.Dir = sourceDir
+		return cmd, func() (bool, string) {
+			return files.IsExecutable(exeFilename), exeFirstName
+		}, nil
 	case mode.Cpp:
 		if files.IsFile("BUILD.bazel") && files.WhichCached("bazel") != "" { // Google-style C++ + Bazel projects
 			return exec.Command("bazel", "build"), everythingIsFine, nil
@@ -891,7 +900,7 @@ func (e *Editor) BuildOrExport(tty *vt.TTY, c *vt.Canvas, status *StatusBar) (st
 	)
 
 	// Use slay for C and C++ builds, and for assembly that slay can build (like 6502 and 65816 assembly for ca65)
-	if e.mode == mode.Brim || e.mode == mode.C || e.mode == mode.Cpp || e.slayAssembly(sourceDir) {
+	if e.mode == mode.C || e.mode == mode.Cpp || e.slayAssembly(sourceDir) {
 		if e.mode == mode.Cpp && files.IsFile("BUILD.bazel") && files.WhichCached("bazel") != "" {
 			goto cmdBuild // Bazel projects use the command-based flow
 		}
