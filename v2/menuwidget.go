@@ -50,6 +50,10 @@ func NewMenuWidget(title string, choices []string, titleColor, arrowColor, textC
 			titleHeight = 0
 		}
 	}
+	menuHeight := len(choices) + titleHeight
+	if centeredTop := (int(canvasHeight) - menuHeight) / 2; centeredTop > 0 && centeredTop < marginTop {
+		marginTop = centeredTop
+	}
 	return &MenuWidget{
 		title:              title,
 		w:                  uint(marginLeft + int(maxlen)),
@@ -90,6 +94,10 @@ func (m *MenuWidget) Resize(canvasWidth, canvasHeight uint) {
 		if len(m.choices)+titleHeight > int(canvasHeight) {
 			titleHeight = 0
 		}
+	}
+	menuHeight := len(m.choices) + titleHeight
+	if centeredTop := (int(canvasHeight) - menuHeight) / 2; centeredTop > 0 && centeredTop < marginTop {
+		marginTop = centeredTop
 	}
 	m.marginLeft = marginLeft
 	m.w = uint(marginLeft + int(maxlen))
