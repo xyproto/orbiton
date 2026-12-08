@@ -2,6 +2,7 @@
 
 ## General
 
+- [ ] If saving a file takes a little while, the progress bar is not cleared afterwards.
 - [ ] When starting Orbiton with `o .` in MINGW64 on win11, .png previews works the first but not the second time.
 - [ ] Fix the issue with unrecognized keys / `kp_ins` !
 - [ ] When editing C and pressing `ctrl-g`: let the status bar also contain the character count.
