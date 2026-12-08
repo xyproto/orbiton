@@ -114,6 +114,8 @@ func Detect(filename string) Mode {
 			mode = Agda
 		case ".amber":
 			mode = Amber
+		case ".b":
+			mode = Brim
 		case ".bas", ".module", ".frm", ".cls", ".ctl", ".vbp", ".vbg", ".form", ".gambas":
 			mode = Basic
 		case ".bat":

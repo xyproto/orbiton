@@ -46,6 +46,9 @@ var (
 	// C/C++ composite type keywords
 	cCompositeTypes = []string{"enum", "struct", "union"}
 
+	// Brim is C + a few extra keywords and some memory safety
+	brimExtraWords = []string{"defer", "or", "print", "println"}
+
 	// Dart + some FFI classes
 	dartWords = []string{"abstract", "ArrayType", "as", "assert", "async", "await", "BigInt", "bool", "break", "case", "catch", "class", "const", "continue", "covariant", "DateTime", "default", "deferred", "Deprecated", "do", "double", "Double", "Duration", "dynamic", "else", "enum", "export", "extends", "extension", "external", "factory", "false", "final", "finally", "Float", "for", "Function", "Future", "get", "hide", "if", "implements", "import", "in", "int", "Int16", "Int32", "Int64", "Int8", "interface", "is", "Iterable", "late", "library", "List", "Map", "mixin", "new", "null", "Null", "num", "Object", "on", "operator", "override", "part", "Pointer", "Queue", "required", "rethrow", "return", "Set", "set", "show", "static", "Stream", "String", "Struct", "super", "switch", "sync", "this", "throw", "true", "try", "typedef", "Uint16", "Uint32", "Uint64", "Uint8", "Uri", "var", "Void", "void", "while", "with", "yield"}
 

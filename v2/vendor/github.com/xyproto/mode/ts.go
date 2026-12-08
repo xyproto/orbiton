@@ -23,7 +23,7 @@ var languageIndentation = map[TabsSpaces][]Mode{
 	{7, true}: {Fortran77},        // Fortran77 is weird
 	{8, true}: {GoMod, Hare, Ivy}, // go.mod files, Hare and Ivy are special
 	// Languages that use tabs (from the opinionated point of view of this package)
-	{4, false}: {AIDL, C, Dingo, Go, GoAssembly, HIDL, Just, Lisp, M4, Make, ManPage, Nroff, Odin, Shader, SuperCollider}, // Tabs
+	{4, false}: {AIDL, Brim, C, Dingo, Go, GoAssembly, HIDL, Just, Lisp, M4, Make, ManPage, Nroff, Odin, Shader, SuperCollider}, // Tabs
 }
 
 // Spaces returns true if spaces should be used for the current mode

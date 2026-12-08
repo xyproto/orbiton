@@ -6,5 +6,5 @@
 
 ### General info
 
-* Version: 0.12.19
+* Version: 0.12.20
 * License: BSD-3

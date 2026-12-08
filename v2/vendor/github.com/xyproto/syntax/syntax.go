@@ -14,7 +14,7 @@ func tokenKind(tok rune, tokText string, inComment *bool, inInclude *bool, m mod
 
 	// Check if we are in a single line comment
 	if (m == mode.Assembly && tok == ';') ||
-		(m != mode.Assembly && m != mode.GoAssembly && m != mode.Clojure && m != mode.Lisp && m != mode.C && m != mode.Cpp && m != mode.Lua && tok == '#') ||
+		(m != mode.Assembly && m != mode.GoAssembly && m != mode.Clojure && m != mode.Lisp && m != mode.Brim && m != mode.C && m != mode.Cpp && m != mode.Lua && tok == '#') ||
 		((m == mode.ABC || m == mode.Lilypond || m == mode.Perl || m == mode.Prolog) && tok == '%') {
 		*inComment = true
 	} else if tok == '\n' {
@@ -23,7 +23,7 @@ func tokenKind(tok rune, tokText string, inComment *bool, inInclude *bool, m mod
 	}
 
 	// Check if this is #include or #define
-	if (m == mode.C || m == mode.Cpp) && (tokText == "include" || tokText == "define" || tokText == "ifdef" || tokText == "ifndef" || tokText == "endif" || tokText == "else" || tokText == "elif") {
+	if (m == mode.Brim || m == mode.C || m == mode.Cpp) && (tokText == "include" || tokText == "define" || tokText == "ifdef" || tokText == "ifndef" || tokText == "endif" || tokText == "else" || tokText == "elif") {
 		*inComment = false
 		if tokText == "include" {
 			*inInclude = true
@@ -32,7 +32,7 @@ func tokenKind(tok rune, tokText string, inComment *bool, inInclude *bool, m mod
 	}
 
 	// If we are inside a #include <...> directive, color tokens as IncludeSystem
-	if *inInclude && (m == mode.C || m == mode.Cpp) {
+	if *inInclude && (m == mode.Brim || m == mode.C || m == mode.Cpp) {
 		if tok == scanner.Char || tok == scanner.String || tok == scanner.RawString {
 			// #include "..." gets String color (local include)
 			*inInclude = false
@@ -350,13 +350,16 @@ func AdjustKeywords(m mode.Mode) {
 	case mode.Shader:
 		AddKeywords([]string{"buffer", "bvec2", "bvec3", "bvec4", "coherent", "dvec2", "dvec3", "dvec4", "flat", "in", "inout", "invariant", "ivec2", "ivec3", "ivec4", "layout", "mat", "mat2", "mat3", "mat4", "noperspective", "out", "precision", "readonly", "restrict", "smooth", "uniform", "uvec2", "uvec3", "uvec4", "vec2", "vec3", "vec4", "volatile", "writeonly"})
 		fallthrough
-	case mode.Arduino, mode.C, mode.Cpp, mode.ObjC:
+	case mode.Arduino, mode.Brim, mode.C, mode.Cpp, mode.ObjC:
 		addKws := []string{"co_await", "co_return", "co_yield", "consteval", "constinit", "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t", "requires", "size_t"}
 		delKws := []string{"fn", "from", "in", "ret", "static"}
 		AddAndRemoveKeywords(addKws, delKws)
 		fallthrough
 	default:
 		addKws := []string{"elif", "endif", "ifeq", "ifneq"}
+		if m == mode.Brim {
+			addKws = append(addKws, brimExtraWords...)
+		}
 		delKws := []string{"build", "done", "package", "require", "set", "super", "type", "when"}
 		AddAndRemoveKeywords(addKws, delKws)
 	}

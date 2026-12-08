@@ -29,9 +29,9 @@ require (
 	github.com/xyproto/kotlinsig v0.0.1
 	github.com/xyproto/lookslikegoasm v1.0.2
 	github.com/xyproto/megafile v1.7.15
-	github.com/xyproto/mode v0.12.19
+	github.com/xyproto/mode v0.12.20
 	github.com/xyproto/oksvg v1.0.1
-	github.com/xyproto/syntax v1.14.11
+	github.com/xyproto/syntax v1.14.13
 	github.com/xyproto/termtitle v1.5.1
 	github.com/xyproto/usermodel v1.3.0
 	github.com/xyproto/vt v1.9.22

@@ -22,6 +22,7 @@ const (
 	Bazel                 // Bazel and Starlark
 	Beef                  // Beef
 	Blueprint             // GNOME Blueprint
+	Brim                  // Brim
 	C                     // C
 	C3                    // C3
 	CMake                 // CMake files
@@ -184,6 +185,8 @@ func (mode Mode) String() string {
 		return "Blueprint"
 	case Blank:
 		return "-"
+	case Brim:
+		return "Brim"
 	case C:
 		return "C"
 	case C3:
