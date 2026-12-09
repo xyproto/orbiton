@@ -11,7 +11,7 @@ require (
 	github.com/gomarkdown/markdown v0.0.0-20261206212324-bf64957bfb2a
 	github.com/jung-kurt/gofpdf v1.16.2
 	github.com/klauspost/asmfmt v1.3.2
-	github.com/mattn/go-runewidth v0.0.31
+	github.com/mattn/go-runewidth v0.0.32
 	github.com/sajari/fuzzy v1.0.0
 	github.com/spf13/pflag v1.1.0
 	github.com/srwiley/rasterx v0.0.0-20261128054241-78f2104be592
@@ -29,9 +29,9 @@ require (
 	github.com/xyproto/kotlinsig v0.0.1
 	github.com/xyproto/lookslikegoasm v1.0.2
 	github.com/xyproto/megafile v1.7.15
-	github.com/xyproto/mode v0.12.20
+	github.com/xyproto/mode v0.12.21
 	github.com/xyproto/oksvg v1.0.1
-	github.com/xyproto/syntax v1.14.14
+	github.com/xyproto/syntax v1.14.15
 	github.com/xyproto/termtitle v1.5.1
 	github.com/xyproto/usermodel v1.3.0
 	github.com/xyproto/vt v1.9.22

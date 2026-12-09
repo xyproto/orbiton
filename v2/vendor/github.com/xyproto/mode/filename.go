@@ -78,7 +78,7 @@ func Detect(filename string) Mode {
 		mode = Config
 	case ext == ".fish":
 		mode = Fish
-	case ext == ".oil" || ext == ".ysh":
+	case ext == ".oil" || ext == ".ysh" || baseFilename == "TINYBUILD":
 		mode = Oil
 	case ext == ".sh" || ext == ".install" || ext == ".ksh" || ext == ".tcsh" || ext == ".bash" || ext == ".zsh" || ext == ".local" || ext == ".profile" || baseFilename == "PKGBUILD" || baseFilename == "APKBUILD" || (strings.HasPrefix(baseFilename, ".") && strings.Contains(baseFilename, "sh")): // This last part covers .bashrc, .zshrc etc
 		mode = Shell

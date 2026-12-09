@@ -51,7 +51,7 @@ const (
 	Fortran77             // Fortran 77
 	Fortran90             // Fortran 90
 	Fennel                // Fennel
-	Fish                  // Fish shell scripts
+	Fish                  // Fish shell scripts and TINYBUILD
 	FSharp                // F#
 	FSTAB                 // Filesystem table
 	Garnet                // Garnet

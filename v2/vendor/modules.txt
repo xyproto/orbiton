@@ -66,7 +66,7 @@ github.com/kr/pty
 # github.com/lucasb-eyer/go-colorful v1.4.1
 ## explicit; go 1.12
 github.com/lucasb-eyer/go-colorful
-# github.com/mattn/go-runewidth v0.0.31
+# github.com/mattn/go-runewidth v0.0.32
 ## explicit; go 1.23
 github.com/mattn/go-runewidth
 # github.com/peterhellberg/gfx v0.0.0-20260907063546-85ca1d9df3fe
@@ -138,7 +138,7 @@ github.com/xyproto/lookslikegoasm
 # github.com/xyproto/megafile v1.7.15
 ## explicit; go 1.26.0
 github.com/xyproto/megafile
-# github.com/xyproto/mode v0.12.20
+# github.com/xyproto/mode v0.12.21
 ## explicit; go 1.23.2
 github.com/xyproto/mode
 # github.com/xyproto/oksvg v1.0.1
@@ -150,7 +150,7 @@ github.com/xyproto/palgen
 # github.com/xyproto/slay v1.3.18
 ## explicit; go 1.25.1
 github.com/xyproto/slay
-# github.com/xyproto/syntax v1.14.14
+# github.com/xyproto/syntax v1.14.15
 ## explicit; go 1.26.0
 github.com/xyproto/syntax
 # github.com/xyproto/termtitle v1.5.1
