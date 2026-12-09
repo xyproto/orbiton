@@ -418,7 +418,7 @@ func main() {
 		}
 		if err := runObuild(obuildArgs, commandName); err != nil {
 			if err.Error() == "no source files found" {
-				fmt.Fprintln(os.Stderr, "no C or C++ sources found")
+				fmt.Fprintln(os.Stderr, "no C, C++ or Brim sources found")
 			} else {
 				fmt.Fprintln(os.Stderr, err)
 			}
