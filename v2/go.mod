@@ -42,7 +42,7 @@ require (
 
 require github.com/xyproto/themes v1.0.3
 
-require github.com/xyproto/slay v1.3.19
+require github.com/xyproto/slay v1.3.20
 
 require (
 	github.com/peterhellberg/gfx v0.0.0-20260907063546-85ca1d9df3fe // indirect
@@ -66,7 +66,7 @@ require (
 	github.com/xyproto/env v1.9.1 // indirect
 	github.com/xyproto/palgen v1.7.3 // indirect
 	golang.org/x/net v0.64.0 // indirect
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	mvdan.cc/sh/v3 v3.15.0 // indirect

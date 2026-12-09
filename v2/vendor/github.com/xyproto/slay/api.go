@@ -35,9 +35,7 @@ func Build(sourceDir string, opts BuildOptions) (BuildResult, error) {
 	proj := detectProject()
 
 	// Defer to a Makefile with a run: rule with file targets, when present.
-	// Explicit win64/watcom builds and Watcom-style Makefiles keep using the
-	// cross-compiling paths instead.
-	if !opts.Win64 && !opts.Watcom && !proj.HasWatcom {
+	if shouldDeferToMakefile(proj, opts) {
 		out, cmds, exe, ok, buildErr := buildWithMakefile()
 		if ok {
 			result.Output = out

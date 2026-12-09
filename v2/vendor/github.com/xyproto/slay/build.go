@@ -378,6 +378,14 @@ func doBuild(opts BuildOptions) error {
 	return doBuildWithDirOverrides(opts, proj)
 }
 
+// shouldDeferToMakefile reports whether the project should be built by its
+// Makefile. Explicit cross-compilation targets and Brim projects are built
+// with the native compiler paths instead, since Brim needs its own flags and
+// library detection.
+func shouldDeferToMakefile(proj Project, opts BuildOptions) bool {
+	return !opts.Win64 && !opts.Watcom && !proj.HasWatcom && !proj.IsBrim
+}
+
 // doBuildWithDirOverrides compiles the project with optional install prefix overrides.
 func doBuildWithDirOverrides(opts BuildOptions, proj Project) error {
 	// Auto-detect win64 from source
@@ -386,9 +394,7 @@ func doBuildWithDirOverrides(opts BuildOptions, proj Project) error {
 	}
 
 	// Defer to a Makefile with a run: rule with file targets, when present.
-	// Explicit win64/watcom builds and Watcom-style Makefiles keep using the
-	// cross-compiling paths instead.
-	if !opts.Win64 && !opts.Watcom && !proj.HasWatcom {
+	if shouldDeferToMakefile(proj, opts) {
 		out, cmds, _, ok, buildErr := buildWithMakefile()
 		if ok {
 			for _, c := range cmds {
