@@ -165,7 +165,7 @@ func compileSourcesCaptured(srcs []string, output string, flags BuildFlags) ([]b
 		}
 		needLink = true
 
-		args := []string{"-std=" + flags.Std, "-MMD"}
+		args := append(stdArgs(flags), "-MMD")
 		args = append(args, flags.CFlags...)
 		args = append(args, flags.Defines...)
 		for _, ip := range flags.IncPaths {

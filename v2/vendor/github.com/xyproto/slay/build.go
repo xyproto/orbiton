@@ -54,6 +54,9 @@ func assembleFlags(proj Project, opts BuildOptions) BuildFlags {
 	if opts.GBA || proj.HasGBA {
 		return assembleGBAFlags(proj, opts)
 	}
+	if proj.IsBrim {
+		return assembleBrimFlags(proj, opts)
+	}
 	// Determine if this is win64 (from options or detected from source)
 	win64 := opts.Win64 || proj.HasWin64
 
@@ -347,68 +350,7 @@ func assembleFlags(proj Project, opts BuildOptions) BuildFlags {
 		}
 	}
 
-	// Resolve pkg-config flags for external includes
-	unresolved := proj.Includes
-	if hasPkgConfig() {
-		seen := make(map[string]bool)
-		resolvedPkgs := make(map[string]bool)
-		unresolved = nil
-		for _, inc := range proj.Includes {
-			pkgName := pkgNameFromIncludeFor(inc, proj.GtkVersion)
-			if pkgName == "" {
-				name, flags := pkgConfigFlagsForHeader(inc)
-				if name == "" {
-					unresolved = append(unresolved, inc)
-				} else if !seen[name] {
-					seen[name] = true
-					bf.CFlags, bf.LDFlags = mergeFlags(bf.CFlags, bf.LDFlags, flags)
-				}
-				continue
-			}
-			if seen[pkgName] {
-				if !resolvedPkgs[pkgName] {
-					unresolved = append(unresolved, inc)
-				}
-				continue
-			}
-			seen[pkgName] = true
-			flags := pkgConfigFlags(pkgName)
-			if flags != "" {
-				resolvedPkgs[pkgName] = true
-				bf.CFlags, bf.LDFlags = mergeFlags(bf.CFlags, bf.LDFlags, flags)
-				continue
-			}
-			unresolved = append(unresolved, inc)
-			if libExists(pkgName) {
-				bf.LDFlags = appendUnique(bf.LDFlags, "-l"+pkgName)
-			}
-		}
-	}
-
-	// Resolve extra flags for special includes
-	extraCFlags, extraLDFlags := resolveExtraFlags(proj.Includes, win64)
-	bf.CFlags = appendAllUnique(bf.CFlags, extraCFlags)
-	bf.LDFlags = appendAllUnique(bf.LDFlags, extraLDFlags)
-
-	// Resolve via platform package manager for unresolved includes
-	pkgCFlags, pkgLDFlags := resolveIncludesViaPackageManager(unresolved, systemIncludeDirs(), win64, bf.Compiler)
-	bf.CFlags = appendAllUnique(bf.CFlags, pkgCFlags)
-	bf.LDFlags = appendAllUnique(bf.LDFlags, pkgLDFlags)
-
-	// lib/ directory
-	if fileExists("lib") {
-		bf.LDFlags = append(bf.LDFlags, "-Llib", "-Wl,-rpath,./lib")
-		soFiles, _ := filepath.Glob("lib/*.so")
-		for _, so := range soFiles {
-			name := filepath.Base(so)
-			name = strings.TrimPrefix(name, "lib")
-			name = strings.TrimSuffix(name, ".so")
-			bf.LDFlags = append(bf.LDFlags, "-l"+name)
-		}
-	}
-
-	// Platform-specific library paths (e.g. -L/usr/pkg/lib on NetBSD)
-	bf.LDFlags = append(bf.LDFlags, extraLDLibPaths()...)
+	bf.addLibraryFlags(proj, win64)
 
 	// Append CPPFLAGS and CFLAGS/CXXFLAGS from the environment last, so that
 	// they can override the flags above. A user-given -std= wins outright.
@@ -619,7 +561,7 @@ func compileSources(srcs []string, output string, flags BuildFlags) error {
 				}
 				mu.Unlock()
 
-				args := []string{"-std=" + flags.Std, "-MMD"}
+				args := append(stdArgs(flags), "-MMD")
 				args = append(args, flags.CFlags...)
 				args = append(args, flags.Defines...)
 				for _, ip := range flags.IncPaths {
@@ -677,7 +619,7 @@ func buildCompileArgs(flags BuildFlags, srcs []string, output string) []string {
 	if flags.Watcom {
 		return watcomArgs(flags, srcs, output)
 	}
-	args := []string{"-std=" + flags.Std}
+	args := stdArgs(flags)
 	args = append(args, flags.CFlags...)
 	args = append(args, flags.Defines...)
 	for _, ip := range flags.IncPaths {
@@ -763,4 +705,76 @@ func mustGetwd() string {
 		return "."
 	}
 	return dir
+}
+
+func (bf *BuildFlags) addLibraryFlags(proj Project, win64 bool) {
+	// Resolve pkg-config flags for external includes
+	unresolved := proj.Includes
+	if hasPkgConfig() {
+		seen := make(map[string]bool)
+		resolvedPkgs := make(map[string]bool)
+		unresolved = nil
+		for _, inc := range proj.Includes {
+			pkgName := pkgNameFromIncludeFor(inc, proj.GtkVersion)
+			if pkgName == "" {
+				name, flags := pkgConfigFlagsForHeader(inc)
+				if name == "" {
+					unresolved = append(unresolved, inc)
+				} else if !seen[name] {
+					seen[name] = true
+					bf.CFlags, bf.LDFlags = mergeFlags(bf.CFlags, bf.LDFlags, flags)
+				}
+				continue
+			}
+			if seen[pkgName] {
+				if !resolvedPkgs[pkgName] {
+					unresolved = append(unresolved, inc)
+				}
+				continue
+			}
+			seen[pkgName] = true
+			flags := pkgConfigFlags(pkgName)
+			if flags != "" {
+				resolvedPkgs[pkgName] = true
+				bf.CFlags, bf.LDFlags = mergeFlags(bf.CFlags, bf.LDFlags, flags)
+				continue
+			}
+			unresolved = append(unresolved, inc)
+			if libExists(pkgName) {
+				bf.LDFlags = appendUnique(bf.LDFlags, "-l"+pkgName)
+			}
+		}
+	}
+
+	// Resolve extra flags for special includes
+	extraCFlags, extraLDFlags := resolveExtraFlags(proj.Includes, win64)
+	bf.CFlags = appendAllUnique(bf.CFlags, extraCFlags)
+	bf.LDFlags = appendAllUnique(bf.LDFlags, extraLDFlags)
+
+	// Resolve via platform package manager for unresolved includes
+	pkgCFlags, pkgLDFlags := resolveIncludesViaPackageManager(unresolved, systemIncludeDirs(), win64, bf.Compiler)
+	bf.CFlags = appendAllUnique(bf.CFlags, pkgCFlags)
+	bf.LDFlags = appendAllUnique(bf.LDFlags, pkgLDFlags)
+
+	// lib/ directory
+	if fileExists("lib") {
+		bf.LDFlags = append(bf.LDFlags, "-Llib", "-Wl,-rpath,./lib")
+		soFiles, _ := filepath.Glob("lib/*.so")
+		for _, so := range soFiles {
+			name := filepath.Base(so)
+			name = strings.TrimPrefix(name, "lib")
+			name = strings.TrimSuffix(name, ".so")
+			bf.LDFlags = append(bf.LDFlags, "-l"+name)
+		}
+	}
+
+	// Platform-specific library paths (e.g. -L/usr/pkg/lib on NetBSD)
+	bf.LDFlags = append(bf.LDFlags, extraLDLibPaths()...)
+}
+
+func stdArgs(flags BuildFlags) []string {
+	if flags.Std == "" {
+		return nil
+	}
+	return []string{"-std=" + flags.Std}
 }

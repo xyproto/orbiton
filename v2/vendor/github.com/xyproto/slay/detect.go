@@ -10,8 +10,8 @@ import (
 	"strings"
 )
 
-// SourceExts are the recognized C/C++ source file extensions.
-var SourceExts = []string{".cpp", ".cc", ".cxx", ".c"}
+// SourceExts are the recognized C/C++ and Brim source file extensions.
+var SourceExts = []string{".cpp", ".cc", ".cxx", ".c", ".b"}
 
 // localIncludePaths are relative paths searched for project headers.
 var localIncludePaths = []string{".", "include", "Include", "..", "../include", "../Include", "common", "Common", "../common", "../Common"}
@@ -156,7 +156,8 @@ type Project struct {
 	TestSources       []string
 	Includes          []string // external includes from source files
 	BoostLibs         []string
-	IsC               bool // true if main source is a .c file
+	IsC               bool // true if main source is a .c or .b file (Brim is a dialect of C)
+	IsBrim            bool
 	HasOpenMP         bool
 	HasBoost          bool
 	HasQt6            bool
@@ -186,6 +187,10 @@ func detectProject() Project {
 	if strings.HasSuffix(p.MainSource, ".c") {
 		p.IsC = true
 	}
+	if strings.HasSuffix(p.MainSource, ".b") {
+		p.IsC = true
+		p.IsBrim = true
+	}
 	if p.MainSource == "" {
 		if srcs, target := assemblyProject(); target != "" {
 			p.MainSource = srcs[0]
@@ -206,6 +211,12 @@ func detectProject() Project {
 	// Final deduplication
 	p.DepSources = uniqueStrings(p.DepSources)
 	p.TestSources = uniqueStrings(p.TestSources)
+
+	if p.MainSource != "" {
+		p.DepSources = slices.DeleteFunc(p.DepSources, func(src string) bool { return !buildsWith(p.IsBrim, src) })
+		p.ExtraMains = slices.DeleteFunc(p.ExtraMains, func(src string) bool { return !buildsWith(p.IsBrim, src) })
+		p.TestSources = slices.DeleteFunc(p.TestSources, func(src string) bool { return !buildsWith(p.IsBrim, src) })
+	}
 
 	allSources := []string{}
 	if p.MainSource != "" {
@@ -491,6 +502,17 @@ func getExtraMains(mainSrc string, testSrcs []string) []string {
 		}
 	}
 	return uniqueStrings(mains)
+}
+
+func buildsWith(brim bool, src string) bool {
+	switch filepath.Ext(src) {
+	case ".b":
+		return brim
+	case ".c":
+		return true
+	default:
+		return !brim
+	}
 }
 
 // isTestFile returns true if the filename matches *_test.* or test.* patterns.
