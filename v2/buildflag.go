@@ -70,11 +70,23 @@ func tryAutoBuild() (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// Brim projects are built by slay, which adds the detected include and
+	// library flags. Do not let a project Makefile shadow that.
+	skipMake := false
+	for _, mf := range []string{"Makefile", "makefile", "GNUmakefile"} {
+		if files.IsFile(filepath.Join(cwd, mf)) {
+			skipMake = slay.DetectProject().IsBrim
+			break
+		}
+	}
 	for _, cand := range autoBuildCandidates() {
 		if !files.IsFile(filepath.Join(cwd, cand.marker)) {
 			continue
 		}
 		if !has(cand.tool) {
+			continue
+		}
+		if cand.tool == "make" && skipMake {
 			continue
 		}
 		args := cand.args
