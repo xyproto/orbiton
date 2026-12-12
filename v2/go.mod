@@ -8,10 +8,10 @@ require (
 	github.com/cyrus-and/gdb v0.0.0-20260120112000-c4757ad21baa
 	github.com/felixge/fgtrace v0.2.0
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/gomarkdown/markdown v0.0.0-20261206212324-bf64957bfb2a
+	github.com/gomarkdown/markdown v0.0.0-20261211203715-0e0adb2c1e1a
 	github.com/jung-kurt/gofpdf v1.16.2
 	github.com/klauspost/asmfmt v1.3.2
-	github.com/mattn/go-runewidth v0.0.32
+	github.com/mattn/go-runewidth v0.0.33
 	github.com/sajari/fuzzy v1.0.0
 	github.com/spf13/pflag v1.1.0
 	github.com/srwiley/rasterx v0.0.0-20261128054241-78f2104be592
@@ -29,14 +29,14 @@ require (
 	github.com/xyproto/kotlinsig v0.0.1
 	github.com/xyproto/lookslikegoasm v1.0.2
 	github.com/xyproto/megafile v1.7.15
-	github.com/xyproto/mode v0.12.21
+	github.com/xyproto/mode v0.12.22
 	github.com/xyproto/oksvg v1.0.1
-	github.com/xyproto/syntax v1.14.15
+	github.com/xyproto/syntax v1.14.16
 	github.com/xyproto/termtitle v1.5.1
 	github.com/xyproto/usermodel v1.3.0
 	github.com/xyproto/vt v1.9.22
 	github.com/xyproto/wordwrap v1.2.0
-	golang.org/x/image v0.48.0
+	golang.org/x/image v0.49.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
@@ -65,9 +65,9 @@ require (
 	github.com/xyproto/distrodetector v1.3.2 // indirect
 	github.com/xyproto/env v1.9.1 // indirect
 	github.com/xyproto/palgen v1.7.3 // indirect
-	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sys v0.51.0
-	golang.org/x/term v0.48.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/term v0.49.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	mvdan.cc/sh/v3 v3.15.0 // indirect
 )

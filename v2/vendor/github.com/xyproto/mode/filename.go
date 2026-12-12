@@ -128,7 +128,7 @@ func Detect(filename string) Mode {
 			mode = Battlestar
 		case ".c":
 			mode = C
-		case ".c3":
+		case ".c3", ".c3c":
 			mode = C3
 		case ".cb", ".cbl", ".cob", ".cby", ".cobol":
 			mode = COBOL
