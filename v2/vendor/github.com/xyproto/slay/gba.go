@@ -46,7 +46,10 @@ func gbaToolPath(name string) string {
 	return ""
 }
 
-// assembleGBAFlags returns the flags for building a GBA ROM with arm-none-eabi-gcc and gba.specs.
+const gbaClangConfig = "/etc/clang/gba.cfg"
+
+// assembleGBAFlags returns the flags for building a GBA ROM with clang and gba.cfg if gba.cfg is installed
+// and DEVKITARM is not set, or else with arm-none-eabi-gcc and gba.specs.
 func assembleGBAFlags(proj Project, opts BuildOptions) BuildFlags {
 	bf := BuildFlags{GBA: true, Compiler: gbaToolPath("arm-none-eabi-gcc"), Std: "gnu17"}
 	if !proj.IsC {
@@ -54,6 +57,18 @@ func assembleGBAFlags(proj Project, opts BuildOptions) BuildFlags {
 		bf.Std = "gnu++17"
 	}
 	arch := []string{"-mcpu=arm7tdmi", "-mthumb", "-mthumb-interwork"}
+	link := []string{"-specs=gba.specs"}
+	if os.Getenv("DEVKITARM") == "" && fileExists(gbaClangConfig) {
+		clang := "clang"
+		if !proj.IsC {
+			clang = "clang++"
+		}
+		if p, err := exec.LookPath(clang); err == nil {
+			bf.Compiler = p
+			arch = []string{"--config=" + gbaClangConfig}
+			link = nil
+		}
+	}
 	bf.CFlags = append(bf.CFlags, arch...)
 	switch {
 	case opts.Debug:
@@ -72,7 +87,7 @@ func assembleGBAFlags(proj Project, opts BuildOptions) BuildFlags {
 		bf.CFlags = append(bf.CFlags, "-Wall")
 	}
 	bf.LDFlags = append(bf.LDFlags, arch...)
-	bf.LDFlags = append(bf.LDFlags, "-specs=gba.specs")
+	bf.LDFlags = append(bf.LDFlags, link...)
 	for _, inc := range proj.Includes {
 		if lib, ok := gbaLibraries[filepath.Base(inc)]; ok {
 			bf.LDFlags = appendUnique(bf.LDFlags, "-l"+lib)
@@ -94,7 +109,10 @@ func gbaFinish(elf, rom string) ([]byte, []string, error) {
 	var commands []string
 	objcopy := gbaToolPath("arm-none-eabi-objcopy")
 	if objcopy == "" {
-		return nil, nil, fmt.Errorf("arm-none-eabi-objcopy was not found")
+		objcopy = gbaToolPath("llvm-objcopy")
+	}
+	if objcopy == "" {
+		return nil, nil, fmt.Errorf("neither arm-none-eabi-objcopy nor llvm-objcopy was found")
 	}
 	steps := []*exec.Cmd{exec.Command(objcopy, "-O", "binary", elf, rom)}
 	if gbafix := gbaToolPath("gbafix"); gbafix != "" {

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -633,7 +634,12 @@ func buildCompileArgs(flags BuildFlags, srcs []string, output string) []string {
 	}
 	args = append(args, "-o", output)
 	args = append(args, srcs...)
-	args = append(args, flags.LDFlags...)
+	for _, f := range flags.LDFlags {
+		if strings.HasPrefix(f, "--config=") && slices.Contains(args, f) {
+			continue
+		}
+		args = append(args, f)
+	}
 	return args
 }
 
