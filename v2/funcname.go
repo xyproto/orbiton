@@ -421,11 +421,19 @@ func (e *Editor) OnlyFunctionNameForLineIndex(n LineIndex) string {
 
 // WriteCurrentFunctionName writes (but does not redraw) the current function name we are within (if any),
 // in the top right corner of the canvas.
+func (e *Editor) funcNameRow() uint {
+	if e.InBookMode() || e.stickyTopBarHeight() > 0 {
+		return 1
+	}
+	return 0
+}
+
 func (e *Editor) WriteCurrentFunctionName(c *vt.Canvas) {
+	row := e.funcNameRow()
 	if useASCII {
 		if ollama.Loaded() && hasBuildErrorExplanationThinking() {
 			ellipsisX := c.Width() - 1
-			c.Write(ellipsisX, 0, e.StatusErrorForeground, e.StatusBackground, string(ellipsisRune))
+			c.Write(ellipsisX, row, e.StatusErrorForeground, e.StatusBackground, string(ellipsisRune))
 		}
 		return
 	}
@@ -457,12 +465,12 @@ func (e *Editor) WriteCurrentFunctionName(c *vt.Canvas) {
 				}
 				heading = " " + heading + " "
 				hx := (canvasWidth - ulen(heading)) - 2
-				c.Write(hx, 0, e.TopRightForeground, e.TopRightBackground, heading)
+				c.Write(hx, row, e.TopRightForeground, e.TopRightBackground, heading)
 			}
 		}
 		if ollama.Loaded() && hasBuildErrorExplanationThinking() {
 			ellipsisX := c.Width() - 1
-			c.Write(ellipsisX, 0, e.StatusErrorForeground, e.StatusBackground, string(ellipsisRune))
+			c.Write(ellipsisX, row, e.StatusErrorForeground, e.StatusBackground, string(ellipsisRune))
 		}
 		return
 	}
@@ -518,9 +526,9 @@ func (e *Editor) WriteCurrentFunctionName(c *vt.Canvas) {
 	var (
 		canvasWidth      = c.Width()
 		x           uint = (canvasWidth - ulen(s)) - 2 // 2 is the right side padding
-		y           uint
-		fg          = e.TopRightForeground
-		bg          = e.TopRightBackground
+		y                = row
+		fg               = e.TopRightForeground
+		bg               = e.TopRightBackground
 	)
 
 	c.Write(x, y, fg, bg, s)

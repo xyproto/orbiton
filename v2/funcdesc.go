@@ -553,7 +553,7 @@ func (e *Editor) describedFunctionScreenRange(c *vt.Canvas, functionName string)
 
 // preferredDescriptionBoxY picks a Y placement that avoids covering the described function
 func (e *Editor) preferredDescriptionBoxY(c *vt.Canvas, functionName string, boxHeight, defaultY int) int {
-	const minY = 2 // leave room for the function name at the top
+	minY := 2 + int(e.funcNameRow())
 
 	if c == nil || boxHeight <= 0 {
 		return defaultY
