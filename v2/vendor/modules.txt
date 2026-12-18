@@ -42,7 +42,7 @@ github.com/felixge/fgtrace/internal
 ## explicit; go 1.23
 github.com/fsnotify/fsnotify
 github.com/fsnotify/fsnotify/internal
-# github.com/gomarkdown/markdown v0.0.0-20261215180856-35ec7f0082ab
+# github.com/gomarkdown/markdown v0.0.0-20261217192233-f2869ef1dd94
 ## explicit; go 1.22
 github.com/gomarkdown/markdown
 github.com/gomarkdown/markdown/ast
@@ -135,7 +135,7 @@ github.com/xyproto/kotlinsig
 # github.com/xyproto/lookslikegoasm v1.0.2
 ## explicit; go 1.23.2
 github.com/xyproto/lookslikegoasm
-# github.com/xyproto/megafile v1.7.15
+# github.com/xyproto/megafile v1.7.16
 ## explicit; go 1.26.0
 github.com/xyproto/megafile
 # github.com/xyproto/mode v0.12.22
@@ -162,7 +162,7 @@ github.com/xyproto/themes
 # github.com/xyproto/usermodel v1.3.0
 ## explicit; go 1.23.1
 github.com/xyproto/usermodel
-# github.com/xyproto/vt v1.9.22
+# github.com/xyproto/vt v1.9.23
 ## explicit; go 1.26.0
 github.com/xyproto/vt
 # github.com/xyproto/wordwrap v1.2.0

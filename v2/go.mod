@@ -8,7 +8,7 @@ require (
 	github.com/cyrus-and/gdb v0.0.0-20260120112000-c4757ad21baa
 	github.com/felixge/fgtrace v0.2.0
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/gomarkdown/markdown v0.0.0-20261215180856-35ec7f0082ab
+	github.com/gomarkdown/markdown v0.0.0-20261217192233-f2869ef1dd94
 	github.com/jung-kurt/gofpdf v1.16.2
 	github.com/klauspost/asmfmt v1.3.2
 	github.com/mattn/go-runewidth v0.0.33
@@ -28,13 +28,13 @@ require (
 	github.com/xyproto/javasig v1.0.3
 	github.com/xyproto/kotlinsig v0.0.1
 	github.com/xyproto/lookslikegoasm v1.0.2
-	github.com/xyproto/megafile v1.7.15
+	github.com/xyproto/megafile v1.7.16
 	github.com/xyproto/mode v0.12.22
 	github.com/xyproto/oksvg v1.0.1
 	github.com/xyproto/syntax v1.14.16
 	github.com/xyproto/termtitle v1.5.1
 	github.com/xyproto/usermodel v1.3.0
-	github.com/xyproto/vt v1.9.22
+	github.com/xyproto/vt v1.9.23
 	github.com/xyproto/wordwrap v1.2.0
 	golang.org/x/image v0.49.0
 	gopkg.in/yaml.v3 v3.0.1
