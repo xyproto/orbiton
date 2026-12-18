@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/xyproto/env/v2"
 	"github.com/xyproto/files"
@@ -315,7 +316,15 @@ func (e *Editor) Run() (string, bool, error) {
 		saveCommand(cmd)
 	}
 
+	kmscon := env.Bool("TINYHAT_KMSCON")
+	if kmscon {
+		fmt.Print("\033]setBackground\a")
+		time.Sleep(200 * time.Millisecond)
+	}
 	output, err := CombinedOutputSetPID(cmd)
+	if kmscon {
+		fmt.Print("\033]setForeground\a")
+	}
 	if emulator && err == nil {
 		output = ""
 	}
