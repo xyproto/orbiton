@@ -54,7 +54,7 @@ func (e *Editor) FullResetRedraw(c *vt.Canvas, status *StatusBar, drawLines, sho
 	}
 
 	// Assign the new canvas to the current canvas
-	*c = newC.Copy() // Copy makes a copy without copying the mutex
+	c.CopyFrom(newC)
 
 	// TODO: Find out why the following lines are needed to properly handle the SIGWINCH resize signal
 

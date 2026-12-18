@@ -538,12 +538,10 @@ func (e *Editor) TableEditor(tty *vt.TTY, status *StatusBar, tableContents *[][]
 	}()
 
 	resizeRedrawFunc := func() {
-		// Create a new canvas, with the new size
-		nc := c.Resized()
-		if nc != nil {
+		// Resize the canvas in place
+		if c.ResizeKeep() {
 			c.Clear()
 			vt.Clear()
-			c = nc
 			tableWidget.Draw(c)
 			c.HideCursorAndRedraw()
 			changed = true

@@ -960,6 +960,12 @@ retry:
 	)
 
 	setupResizeSignal(sigChan)
+	if w, h := vt.MustTermSize(); w != c.W() || h != c.H() {
+		select {
+		case sigChan <- resizeSignal:
+		default:
+		}
+	}
 
 	ctx, cancelFunc := context.WithCancel(context.Background())
 
@@ -974,12 +980,10 @@ retry:
 			select {
 			case <-sigChan:
 				resizeMut.Lock()
-				nc := c.Resized()
-				if nc != nil {
+				if c.ResizeKeep() {
 					c.Clear()
 					vt.Clear()
 					c.HideCursorAndDraw()
-					c = nc
 				}
 
 				for _, pellet := range pellets {

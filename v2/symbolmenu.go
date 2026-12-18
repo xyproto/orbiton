@@ -41,11 +41,9 @@ func (e *Editor) SymbolMenu(tty *vt.TTY, status *StatusBar, title string, choice
 			select {
 			case <-sigChan:
 				resizeMut.Lock()
-				nc := c.Resized()
-				if nc != nil {
+				if c.ResizeKeep() {
 					c.Clear()
 					vt.Clear()
-					c = nc
 					symbolMenu.Draw(c)
 					c.HideCursorAndRedraw()
 					changed = true

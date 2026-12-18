@@ -166,10 +166,8 @@ func (e *Editor) Menu(status *StatusBar, tty *vt.TTY, title string, choices []st
 			select {
 			case <-sigChan:
 				resizeMut.Lock()
-				nc := c.Resized()
-				if nc != nil {
+				if c.ResizeKeep() {
 					vt.Clear()
-					c = nc
 					c.Clear()
 					c.FillBackground(bgColor)
 					menu.Resize(c.W(), c.H())

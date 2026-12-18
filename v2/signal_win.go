@@ -18,6 +18,8 @@ var (
 	cancelPreviousSignalHandler context.CancelFunc
 )
 
+var resizeSignal os.Signal = os.Interrupt
+
 // Windows stub for setting up window resize signal handling
 func setupResizeSignal(sigChan chan os.Signal) {
 	// On Windows, terminal resize events work differently

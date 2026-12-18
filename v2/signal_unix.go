@@ -8,6 +8,8 @@ import (
 	"syscall"
 )
 
+var resizeSignal os.Signal = syscall.SIGWINCH
+
 // Unix implementation for setting up window resize signal handling
 func setupResizeSignal(sigChan chan os.Signal) {
 	signal.Notify(sigChan, syscall.SIGWINCH)

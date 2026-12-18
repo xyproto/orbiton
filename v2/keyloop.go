@@ -439,6 +439,11 @@ func Loop(tty *vt.TTY, fnord FilenameOrData, lineNumber LineNumber, colNumber Co
 	// ctrl-c, USR1 and terminal resize handlers
 	const onlyClearSignals = false
 	e.SetUpSignalHandlers(c, tty, status, onlyClearSignals)
+	if w, h := vt.MustTermSize(); w != c.W() || h != c.H() {
+		e.linesMut.Lock()
+		e.FullResetRedraw(c, status, false, false)
+		e.linesMut.Unlock()
+	}
 
 	// Monitor a read-only file?
 	if monitorAndReadOnly {
