@@ -8,8 +8,8 @@ github.com/DataDog/gostackparse
 # github.com/JohannesKaufmann/dom v0.3.2
 ## explicit; go 1.26.0
 github.com/JohannesKaufmann/dom
-# github.com/JohannesKaufmann/html-to-markdown/v2 v2.5.2
-## explicit; go 1.25.0
+# github.com/JohannesKaufmann/html-to-markdown/v2 v2.5.3
+## explicit; go 1.26.0
 github.com/JohannesKaufmann/html-to-markdown/v2
 github.com/JohannesKaufmann/html-to-markdown/v2/collapse
 github.com/JohannesKaufmann/html-to-markdown/v2/converter
