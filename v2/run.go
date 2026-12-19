@@ -63,6 +63,7 @@ func (e *Editor) Run() (string, bool, error) {
 		if cmd = slay.Chip8EmulatorCommand(rom); cmd == nil {
 			return "", false, errors.New("please install Octo (octo-run) to run " + filepath.Base(rom))
 		}
+		cmd = guiCommand(cmd.Path, cmd.Args[1:]...)
 	case mode.VersionChecker:
 		cmd = exec.Command("pkgctl version check", sourceFilename)
 	case mode.Shell:
@@ -149,7 +150,7 @@ func (e *Editor) Run() (string, bool, error) {
 		case isWindows:
 			cmd = exec.Command("cmd", "/C", "start", "", pdfFilename)
 		default:
-			cmd = exec.Command("xdg-open", pdfFilename)
+			cmd = guiCommand("xdg-open", pdfFilename)
 		}
 	case mode.Markdown:
 		cmd = exec.Command("algernon", "-m", sourceFilename)
@@ -451,6 +452,29 @@ func (e *Editor) DrawOutput(c *vt.Canvas, maxLines int, title, collectedOutput s
 	if repositionCursorAfterDrawing {
 		e.EnableAndPlaceCursor(c)
 	}
+}
+
+func onTinyHatConsole() bool {
+	return env.Bool("TINYHAT_KMSCON") && !env.Has("WAYLAND_DISPLAY") && files.WhichCached("dwl") != ""
+}
+
+func guiCommand(name string, args ...string) *exec.Cmd {
+	if !onTinyHatConsole() {
+		return exec.Command(name, args...)
+	}
+	quoted := make([]string, 0, len(args)+1)
+	for _, a := range append([]string{name}, args...) {
+		quoted = append(quoted, "'"+strings.ReplaceAll(a, "'", `'\''`)+"'")
+	}
+	return exec.Command("dwl", "-1", "-s", "exec "+strings.Join(quoted, " "))
+}
+
+func runOnConsole(cmd *exec.Cmd) error {
+	fmt.Print("\033]setBackground\a")
+	time.Sleep(200 * time.Millisecond)
+	err := cmd.Run()
+	fmt.Print("\033]setForeground\a")
+	return err
 }
 
 // CombinedOutputSetPID runs the command and returns its combined standard output and standard error.

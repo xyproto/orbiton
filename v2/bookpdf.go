@@ -1015,6 +1015,17 @@ func (e *Editor) viewBookPDF(c *vt.Canvas, tty *vt.TTY, status *StatusBar) {
 		status.Show(c, e)
 		return
 	}
+	if onTinyHatConsole() {
+		cmd := guiCommand("zathura", pdfFilename)
+		cmd.Dir = filepath.Dir(absFilename)
+		if err := runOnConsole(cmd); err != nil {
+			status.SetError(err)
+		}
+		e.redraw.Store(true)
+		e.redrawCursor.Store(true)
+		status.Show(c, e)
+		return
+	}
 	cmd := exec.Command("zathura", pdfFilename)
 	cmd.Dir = filepath.Dir(absFilename)
 	if err := cmd.Start(); err != nil {
