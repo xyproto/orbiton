@@ -602,7 +602,7 @@ func dosExecutable(sourceDir, sourceFilename string) string {
 	return ""
 }
 
-// isDOSExecutable checks if the given file is an MZ executable without a Windows PE header
+// isDOSExecutable checks if the given file is an MZ executable without a Windows NE or PE header
 func isDOSExecutable(filename string) bool {
 	f, err := os.Open(filename)
 	if err != nil {
@@ -618,7 +618,7 @@ func isDOSExecutable(filename string) bool {
 	if _, err := f.ReadAt(signature, peOffset); err != nil {
 		return true
 	}
-	return string(signature) != "PE\x00\x00"
+	return string(signature) != "PE\x00\x00" && string(signature[:2]) != "NE"
 }
 
 // dosboxCommand returns a command that runs the given DOS program in DOSBox-X, DOSBox Staging
