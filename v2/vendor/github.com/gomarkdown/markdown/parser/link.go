@@ -19,7 +19,7 @@ const (
 )
 
 func isReferenceStyleLink(data []byte, pos int, t linkType) bool {
-	if t == linkDeferredFootnote {
+	if t == linkDeferredFootnote || t == linkInlineFootnote {
 		return false
 	}
 	return pos < len(data)-1 && data[pos] == '[' && data[pos+1] != '^'
@@ -109,9 +109,23 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 	// (this is much more lax than original markdown syntax)
 	i = textutil.SkipWhile(data, i, IsSpace)
 
+	// `[^1](c)` is a link with the text `^1`, as in CommonMark. `[^1] (c)` and
+	// `[^1](a b)` are a footnote and text. `^[x](c)` is a caret and a link,
+	// while `^[note](a b)` and `^[note](unclosed` stay an inline footnote.
+	inlineDone := false
+	if i == txtE+1 && textutil.ByteAt(data, i, '(') && (t == linkInlineFootnote || t == linkDeferredFootnote) {
+		if end, l, ti, ok := parseInlineLink(p, data, i); ok && !bytes.ContainsAny(l, " \t\n\r\f\v") {
+			if t == linkInlineFootnote {
+				return 0, nil
+			}
+			i, link, title, t, inlineDone = end, l, ti, linkNormal, true
+		}
+	}
+
 	// inline style link
 	switch {
-	case textutil.ByteAt(data, i, '('):
+	case inlineDone:
+	case (t == linkNormal || t == linkImg) && textutil.ByteAt(data, i, '('):
 		var ok bool
 		i, link, title, ok = parseInlineLink(p, data, i)
 		if !ok {
@@ -184,15 +198,13 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 				fragment = strconv.AppendInt(fragment, int64(noteID), 10)
 			}
 
+			// Two inline notes with the same text (or the same first
+			// 16 slug characters) get different fragments.
 			ref := &reference{
-				noteID:   noteID,
-				link:     fragment,
-				title:    id,
-				footnote: footnoteNode,
+				link:  fragment,
+				title: id,
 			}
-
-			p.notes = append(p.notes, ref)
-			p.refsRecord[string(ref.link)] = struct{}{}
+			p.addNote(ref, footnoteNode)
 
 			link = ref.link
 			title = ref.title
@@ -215,11 +227,16 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 				return 0, nil
 			}
 
-			if t == linkDeferredFootnote && !p.isFootnote(lr) {
-				lr.noteID = len(p.notes) + 1
-				lr.footnote = footnoteNode
-				p.notes = append(p.notes, lr)
-				p.refsRecord[string(lr.link)] = struct{}{}
+			// A footnote becomes a note when it is first used. A reference
+			// from ReferenceOverride is new for each use, so it is the note
+			// of an earlier use with its fragment.
+			if t == linkDeferredFootnote && lr.footnote == nil {
+				note := p.noteSlugs[string(textutil.Slugify(lr.link))]
+				if lr.overridden && note != nil && note.overridden {
+					lr = note
+				} else {
+					p.addNote(lr, footnoteNode)
+				}
 			}
 
 			// keep link and title from reference
@@ -241,7 +258,7 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 
 	var uLink []byte
 	if (t == linkNormal || t == linkImg) && len(link) > 0 {
-		uLink = unescapeBytes(link)
+		uLink = unescapeURL(link)
 	}
 
 	var inlineAttr *ast.Attribute
@@ -257,7 +274,7 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 	case linkNormal:
 		link := &ast.Link{
 			Destination: uLink,
-			Title:       title,
+			Title:       unescapeTitle(title),
 			DeferredID:  linkID,
 		}
 		applyAttribute(link, inlineAttr)
@@ -276,7 +293,7 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 	case linkImg:
 		image := &ast.Image{
 			Destination: uLink,
-			Title:       title,
+			Title:       unescapeTitle(title),
 		}
 		applyAttribute(image, inlineAttr)
 		ast.AppendChild(image, newTextNode(data[1:txtE]))
