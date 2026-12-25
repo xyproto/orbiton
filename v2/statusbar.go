@@ -16,6 +16,8 @@ import (
 const (
 	fourSpaces = "    "
 	fiveSpaces = "     "
+
+	bookMinStatusDuration = 500 * time.Millisecond
 )
 
 var (
@@ -36,6 +38,7 @@ type StatusBar struct {
 	offsetY            int               // scroll offset
 	isError            bool              // is this an error message that should be shown after redraw?
 	nanoMode           bool              // Nano emulation?
+	shownAt            time.Time         // when the current message was shown in book mode
 }
 
 // Used for keeping track of how many status messages are lined up to be cleared
@@ -54,7 +57,7 @@ var stickyBarsJustDrawn atomic.Bool
 // background color for clearing and a duration for how long to display status messages.
 func (e *Editor) NewStatusBar(statusDuration time.Duration, initialMessageAfterRedraw string) *StatusBar {
 	mutOnce.Do(func() { mut = &sync.RWMutex{} })
-	return &StatusBar{e, "", initialMessageAfterRedraw, e.StatusForeground, e.StatusBackground, e.StatusErrorForeground, e.StatusErrorBackground, statusDuration, 0, false, e.nanoMode.Load()}
+	return &StatusBar{e, "", initialMessageAfterRedraw, e.StatusForeground, e.StatusBackground, e.StatusErrorForeground, e.StatusErrorBackground, statusDuration, 0, false, e.nanoMode.Load(), time.Time{}}
 }
 
 // Draw will draw the status bar to the canvas
@@ -74,22 +77,19 @@ func (sb *StatusBar) Draw(c *vt.Canvas, offsetY int) {
 	msgX := max((w-len(sb.msg))/2, 0)
 
 	// In text book mode the bottom bar uses stickyBottomBarFormat (or
-	// the book text mode default). The status message, if any, is passed
-	// through [[...]] fields in the format string. When the bars are
-	// toggled off, skip the formatted bar and fall through to the normal
-	// centered-message path.
-	if sb.editor.bookTextMode() && sb.editor.stickyStatusBars {
-		e := sb.editor
-		format := e.stickyBottomBarFormat
-		if format == "" {
-			_, format = e.defaultStickyBarFormats()
+	// the book text mode default). The status message, if any, is drawn
+	// centered on the row above.
+	if sb.editor.bookTextMode() {
+		if e := sb.editor; e.stickyStatusBars {
+			format := e.stickyBottomBarFormat
+			if format == "" {
+				_, format = e.defaultStickyBarFormats()
+			}
+			e.drawBar(c, h, w, e.expandStatusBarFormat(format, ""), e.bookBarStyle())
 		}
-		text := e.expandStatusBarFormat(format, sb.msg)
-		e.drawBar(c, h, w, text, e.bookBarStyle())
-		mut.Lock()
-		sb.offsetY = offsetY
-		mut.Unlock()
-		return
+		if h > 0 {
+			h--
+		}
 	}
 
 	if sb.IsError() {
@@ -178,9 +178,24 @@ func (sb *StatusBar) SetError(err error) {
 	sb.SetErrorMessage(err.Error())
 }
 
+func (sb *StatusBar) markShown() {
+	mut.Lock()
+	sb.shownAt = time.Now()
+	mut.Unlock()
+}
+
+func (sb *StatusBar) mustStay() bool {
+	mut.RLock()
+	defer mut.RUnlock()
+	return sb.msg != "" && sb.editor.InBookMode() && time.Since(sb.shownAt) < bookMinStatusDuration
+}
+
 // Clear will set the message to nothing and then use the editor contents
 // to remove the status bar field at the bottom of the editor.
 func (sb *StatusBar) Clear(c *vt.Canvas, repositionCursorAfterDrawing bool) {
+	if sb.mustStay() {
+		return
+	}
 	mut.Lock()
 	defer mut.Unlock()
 
@@ -227,6 +242,9 @@ func (sb *StatusBar) Clear(c *vt.Canvas, repositionCursorAfterDrawing bool) {
 
 // ClearAll will clear all status messages
 func (sb *StatusBar) ClearAll(c *vt.Canvas, repositionCursorAfterDrawing bool) {
+	if sb.mustStay() {
+		return
+	}
 	mut.Lock()
 	defer mut.Unlock()
 
@@ -278,6 +296,7 @@ func (sb *StatusBar) Show(c *vt.Canvas, e *Editor) {
 	if c == nil {
 		return
 	}
+	sb.markShown()
 
 	// In book mode with graphics, show the message via the graphical status bar.
 	if sb.editor.bookGraphicalMode() {
@@ -326,8 +345,12 @@ func (sb *StatusBar) Show(c *vt.Canvas, e *Editor) {
 	// directly with the current message and schedule an auto-clear so
 	// the bar reverts to showing the field value after the normal timeout.
 	if e.stickyBarsHandleStatus() {
-		msg := sb.Message()
-		e.drawBothBars(c, msg)
+		if e.bookTextMode() {
+			e.bookTextModeRender(c)
+			sb.Draw(c, e.pos.OffsetY())
+		} else {
+			e.drawBothBars(c, sb.Message())
+		}
 		c.Draw()
 		stickyBarsJustDrawn.Store(true)
 		mut.RLock()
@@ -348,6 +371,14 @@ func (sb *StatusBar) Show(c *vt.Canvas, e *Editor) {
 			sb.isError = false
 			mut.Unlock()
 			e.redraw.Store(true)
+			if e.bookTextMode() && !notRegularEditingRightNow.Load() {
+				e.linesMut.Lock()
+				e.bookTextModeRender(c)
+				sb.Draw(c, e.pos.OffsetY())
+				c.Draw()
+				e.bookTextModePlaceCursor(c)
+				e.linesMut.Unlock()
+			}
 		}()
 		return
 	}
@@ -419,6 +450,7 @@ func (sb *StatusBar) ShowNoTimeout(c *vt.Canvas, e *Editor) {
 	if c == nil {
 		return
 	}
+	sb.markShown()
 
 	// In book mode (graphical), route through the auto-clearing Show path
 	if sb.editor.bookGraphicalMode() {
@@ -444,6 +476,7 @@ func (sb *StatusBar) ShowNoTimeout(c *vt.Canvas, e *Editor) {
 			mut.Unlock()
 			// Redraw directly since ReadKey blocks until the next keypress
 			e.linesMut.Lock()
+			e.bookTextModeRender(c)
 			sb.Draw(c, e.pos.OffsetY())
 			c.Draw()
 			e.linesMut.Unlock()

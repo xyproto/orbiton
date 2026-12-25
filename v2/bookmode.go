@@ -136,7 +136,7 @@ func (e *Editor) bookBottomCornerBG() color.NRGBA {
 	if env.Str("TERM") == "xterm-kitty" {
 		return color.NRGBA{0x00, 0x00, 0x00, 0x00}
 	}
-	if e.stickyStatusBars || bookGetTemporaryStatusMsg() != "" {
+	if e.stickyStatusBars {
 		return e.bookGraphicalStatusBarBG()
 	}
 	return color.NRGBA{0x00, 0x00, 0x00, 0xff}
@@ -385,7 +385,7 @@ const bookTextTopBarRows = 1
 // bookEditRows returns the number of terminal rows available for book content.
 func (e *Editor) bookEditRows(totalRows uint) uint {
 	reserved := uint(0)
-	if e.bookTextMode() || e.stickyStatusBars || bookGetTemporaryStatusMsg() != "" {
+	if e.bookTextMode() || e.stickyStatusBars {
 		reserved++ // bottom status bar
 	}
 	if e.bookTextMode() {
@@ -4497,8 +4497,7 @@ func (e *Editor) bookOverlayFocusDim(dst *image.RGBA, pixW, pixH, editRows int, 
 
 // bookStatusBarImage renders the status bar strip as a standalone RGBA image.
 // Line/col anchor left, words/progress anchor right, and numeric padding is
-// fixed-width so the bar doesn't reflow as the cursor moves. A pending message
-// replaces the stats half and is shown centered.
+// fixed-width so the bar doesn't reflow as the cursor moves.
 func (e *Editor) bookStatusBarImage(pixW, statusPixH int, renderH uint) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, pixW, statusPixH))
 
@@ -4541,19 +4540,11 @@ func (e *Editor) bookStatusBarImage(pixW, statusPixH int, renderH uint) *image.R
 	sbAscent := faceAscent(fs.statusBar, fs.statusBarSize)
 	baseline := (statusPixH+sbAscent)/2 + 1
 
-	// When stats are hidden and no message is pending, the bar is empty.
-	statusMsg := strings.TrimSpace(bookGetTemporaryStatusMsg())
-	if !e.stickyStatusBars && statusMsg == "" {
-		return img
-	}
-
-	// Use the format string to produce the bar text, passing any pending
-	// status message so [[...]] blocks can show it.
 	format := e.stickyBottomBarFormat
 	if format == "" {
 		_, format = e.defaultStickyBarFormats()
 	}
-	text := e.expandStatusBarFormat(format, statusMsg, true)
+	text := e.expandStatusBarFormat(format, "", true)
 
 	// Split on <-> into left / center / right segments.
 	parts := strings.Split(text, "<->")
@@ -4655,16 +4646,16 @@ func (e *Editor) bookStatusBarImage(pixW, statusPixH int, renderH uint) *image.R
 }
 
 // bookComposeFullPage builds a single RGBA image covering the full terminal:
-// the rounded page (content + selection + cursor) on top, and the status bar
-// strip at the bottom unless it is hidden with no pending message.
+// the rounded page (content + selection + cursor) on top, the status bar strip
+// at the bottom unless it is hidden, and any pending message on the row above.
 func (e *Editor) bookComposeFullPage(pixW, rowsTotal, editRows int, renderH uint) *image.RGBA {
 	editPixH := editRows * int(renderH)
 	pageImg := e.bookPageToImage(pixW, editPixH, editRows, renderH)
 
 	// If the page already covers the full terminal (status bar hidden and no
 	// pending message), just return the page image unchanged.
-	showStatus := e.stickyStatusBars || bookGetTemporaryStatusMsg() != ""
-	if !showStatus || rowsTotal <= editRows {
+	statusMsg := strings.TrimSpace(bookGetTemporaryStatusMsg())
+	if rowsTotal <= editRows && statusMsg == "" {
 		return pageImg
 	}
 
@@ -4688,10 +4679,37 @@ func (e *Editor) bookComposeFullPage(pixW, rowsTotal, editRows int, renderH uint
 	// Copy the page (content + selection + cursor + top rounded corners) to the top.
 	draw.Draw(full, image.Rect(0, 0, pixW, editPixH), pageImg, image.Point{}, draw.Src)
 	// Paint the status strip(s) at the bottom (typically one row).
-	statusPixH := totalPixH - editPixH
-	status := e.bookStatusBarImage(pixW, statusPixH, renderH)
-	draw.Draw(full, image.Rect(0, editPixH, pixW, totalPixH), status, image.Point{}, draw.Src)
+	if statusPixH := totalPixH - editPixH; statusPixH > 0 {
+		status := e.bookStatusBarImage(pixW, statusPixH, renderH)
+		draw.Draw(full, image.Rect(0, editPixH, pixW, totalPixH), status, image.Point{}, draw.Src)
+	}
+	if statusMsg != "" && rowsTotal > 1 {
+		e.bookDrawStatusMessage(full, statusMsg, (rowsTotal-2)*int(renderH), int(renderH))
+	}
 	return full
+}
+
+func (e *Editor) bookDrawStatusMessage(img *image.RGBA, msg string, y, rowH int) {
+	bgClr, textClr := color.NRGBA{0x00, 0x00, 0x00, 0xff}, color.NRGBA{0xff, 0xff, 0xff, 0xff}
+	if e.bookDarkMode {
+		bgClr, textClr = textClr, bgClr
+	}
+	fs, err := bookFaces(max(float64(rowH)*0.72, 6))
+	if err != nil {
+		return
+	}
+	pixW := img.Bounds().Dx()
+	measure := func(s string) int {
+		return (&font.Drawer{Face: fs.statusBar}).MeasureString(s).Round()
+	}
+	for runes := []rune(msg); measure(msg) > pixW-2*rowH && len(runes) > 1; {
+		runes = runes[:len(runes)-1]
+		msg = string(runes) + "…"
+	}
+	w := measure(msg)
+	x := (pixW - w) / 2
+	draw.Draw(img, image.Rect(x-rowH, y, x+w+rowH, y+rowH), image.NewUniform(bgClr), image.Point{}, draw.Src)
+	drawString(img, fs.statusBar, x, y+(rowH+faceAscent(fs.statusBar, fs.statusBarSize))/2+1, msg, textClr)
 }
 
 // countDisplayRowsTo returns the display-row index at which targetDoc appears
