@@ -34,8 +34,15 @@ func assembleWatcomFlags(proj Project, opts BuildOptions) BuildFlags {
 	bf := BuildFlags{Watcom: true, Compiler: findWatcomCompiler()}
 	if root := findWatcomRoot(); root != "" {
 		bf.IncPaths = append(bf.IncPaths, filepath.Join(root, "h"))
+		if proj.HasWin16 {
+			bf.IncPaths = append(bf.IncPaths, filepath.Join(root, "h", "win"))
+		}
 	}
-	bf.CFlags = append(bf.CFlags, "-q", "-bt=dos", "-ms")
+	if proj.HasWin16 {
+		bf.CFlags = append(bf.CFlags, "-q", "-bt=windows", "-l=windows", "-ms")
+	} else {
+		bf.CFlags = append(bf.CFlags, "-q", "-bt=dos", "-ms")
+	}
 	if proj.IsC {
 		bf.CFlags = append(bf.CFlags, "-za99")
 	}

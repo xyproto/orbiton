@@ -85,6 +85,10 @@ func leftAngle(p *Parser, data []byte, offset int) (int, ast.Node) {
 	if len(link) == 0 {
 		return end, nil
 	}
+	// links cannot contain other links
+	if p.InsideLink {
+		return end, newTextNode(stripMailto(link))
+	}
 	node := &ast.Link{
 		Destination: link,
 	}
@@ -281,7 +285,7 @@ func tagLength(data []byte) (autolink autolinkType, end int) {
 		return
 	}
 
-	for i < len(data) && (IsAlnum(data[i]) || data[i] == '.' || data[i] == '+' || data[i] == '-') {
+	for i < len(data) && (IsAlnum(data[i]) || data[i] == '.' || data[i] == '+' || data[i] == '-' || data[i] == '_') {
 		i++
 	}
 	if i > 1 && textutil.ByteAt(data, i, '@') {
@@ -290,7 +294,8 @@ func tagLength(data []byte) (autolink autolinkType, end int) {
 		}
 	}
 
-	if i > 2 && textutil.ByteAt(data, i, ':') {
+	// unlike an email address, a scheme can't have a '_'
+	if i > 2 && textutil.ByteAt(data, i, ':') && bytes.IndexByte(data[:i], '_') < 0 {
 		autolink = normalAutolink
 		i++
 		contentStart := i

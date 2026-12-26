@@ -17,6 +17,7 @@ type reference struct {
 	noteID   int // 0 if not a footnote ref
 	hasBlock bool
 	footnote ast.Node // a link to the Item node within a list of footnotes
+	nesting  int      // how many inline footnotes deep an inline footnote is
 
 	text []byte // only gets populated by refOverride feature with Reference.Text
 
@@ -113,8 +114,13 @@ func isReference(p *Parser, data []byte, tabSize int) int {
 		ref.title = data[titleOffset:titleEnd]
 	}
 
-	// id matches are case-insensitive
-	id := string(bytes.ToLower(data[idOffset:idEnd]))
+	// Labels match case-insensitively, with consecutive internal
+	// whitespace collapsed to a single space. A label of only
+	// whitespace is not a reference (a footnote may be empty).
+	id := textutil.LegacyLabel(string(data[idOffset:idEnd]))
+	if noteID == 0 && id == "" {
+		return 0
+	}
 
 	p.refs[id] = ref
 
@@ -130,19 +136,39 @@ func isReference(p *Parser, data []byte, tabSize int) int {
 }
 
 func scanLinkRef(data []byte, i int) (linkOffset, linkEnd, titleOffset, titleEnd, lineEnd int) {
-	// link: whitespace-free sequence, optionally between angle brackets.
-	// The opening '<' is not part of the destination, so remember it before
-	// advancing; checking data[linkOffset] afterwards never sees it.
+	// link: whitespace-free sequence, or a sequence between angle
+	// brackets, which may contain spaces: the brackets delimit it, as in
+	// the inline form [foo](</my uri>). The opening '<' is not part of
+	// the destination, so remember it before advancing; checking
+	// data[linkOffset] afterwards never sees it.
 	bracketed := false
 	if data[i] == '<' {
 		i++
 		bracketed = true
 	}
 	linkOffset = i
-	i = skipUntilAny(data, i, " \t\n\r")
-	linkEnd = i
-	if bracketed && linkEnd > linkOffset && data[linkEnd-1] == '>' {
-		linkEnd--
+	if bracketed {
+		// Scan to the closing '>' on this line, skipping an escaped one.
+		// Without a closing bracket this is not a bracketed destination;
+		// fall through to the whitespace-delimited scan below.
+		for j := i; j < len(data) && data[j] != '\n' && data[j] != '\r'; j++ {
+			if data[j] == '\\' && j+1 < len(data) && data[j+1] != '\n' && data[j+1] != '\r' {
+				j++
+				continue
+			}
+			if data[j] == '>' {
+				linkEnd = j
+				i = j + 1
+				break
+			}
+		}
+	}
+	if linkEnd == 0 {
+		i = skipUntilAny(data, i, " \t\n\r")
+		linkEnd = i
+		if bracketed && linkEnd > linkOffset && data[linkEnd-1] == '>' {
+			linkEnd--
+		}
 	}
 
 	// optional spacer: (space | tab)* (newline | '\'' | '"' | '(' )
@@ -219,14 +245,14 @@ func scanFootnote(data []byte, i, indentSize int) (blockStart, blockEnd int, con
 	blockEnd = i
 
 	// process the following lines
-	containsBlankLine := false
+	blankLines := 0
 
 gatherLines:
 	for blockEnd < len(data) {
 		// if it is an empty line, guess that it is part of this item
 		// and move on to the next line
 		var blank bool
-		if i, blank = nextGatheredLine(data, blockEnd, i, &containsBlankLine); blank {
+		if i, blank = nextGatheredLine(data, blockEnd, i, &blankLines); blank {
 			blockEnd = i
 			continue
 		}
@@ -238,11 +264,8 @@ gatherLines:
 			break gatherLines
 		}
 
-		// if there were blank lines before this one, insert a new one now
-		if containsBlankLine {
-			raw.WriteByte('\n')
-			containsBlankLine = false
-		}
+		// if there were blank lines before this one, insert them now
+		writeBlankLines(&raw, &blankLines)
 
 		// get rid of that first tab, write to buffer
 		raw.Write(data[blockEnd+n : i])

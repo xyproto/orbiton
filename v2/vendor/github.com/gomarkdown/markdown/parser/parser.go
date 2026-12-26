@@ -6,7 +6,6 @@ package parser
 import (
 	"bytes"
 	"strconv"
-	"strings"
 
 	"github.com/gomarkdown/markdown/ast"
 	"github.com/gomarkdown/markdown/internal/textutil"
@@ -54,6 +53,7 @@ type Parser struct {
 	inlineCallback [256]InlineParser
 	nesting        int
 	maxNesting     int
+	noteNesting    int // nesting of the inline footnote whose text is parsed
 	InsideLink     bool
 	indexCnt       int // incremented after every index
 
@@ -73,7 +73,7 @@ type Parser struct {
 	// codeSpans remembers where the backtick run under the inline cursor
 	// closes, so retrying it from each of its bytes does not rescan the
 	// rest of the input each time.
-	codeSpans codeSpanCache
+	codeSpans codeSpanIndex
 
 	// spaces remembers the space run under the inline cursor, since the
 	// line-break callback fires for every space in it.
@@ -184,11 +184,17 @@ func (p *Parser) getRef(refid string) (ref *reference, found bool) {
 				overridden: true}, true
 		}
 	}
-	// refs are case insensitive
+	// Labels match case-insensitively, with consecutive internal
+	// whitespace collapsed to a single space.
 	if p.Opts.Flags&CommonMark != 0 {
 		ref, found = p.refs[commonMarkLabel([]byte(refid))]
 	} else {
-		ref, found = p.refs[strings.ToLower(refid)]
+		key := textutil.LegacyLabel(refid)
+		// A whitespace-only label must not match an empty footnote [^].
+		if key == "" && refid != "" {
+			return nil, false
+		}
+		ref, found = p.refs[key]
 	}
 	return ref, found
 }
@@ -334,7 +340,7 @@ func (p *Parser) Parse(input []byte) ast.Node {
 		p.Finalize(p.tip)
 	}
 	// Walk the tree again and process inline markdown in each block.
-	p.parseInlineContainers(p.Doc, true)
+	p.parseInlineContainers(p.Doc)
 
 	if p.Opts.Flags&SkipFootnoteList == 0 {
 		p.parseRefsToAST()
@@ -410,40 +416,43 @@ func (p *Parser) parseRefsToAST() {
 		ListFlags:       ast.ListTypeOrdered,
 	}
 	p.AddBlock(&ast.Footnotes{})
-	block := p.AddBlock(list)
+	p.AddBlock(list)
 	flags := ast.ListItemBeginningOfList
-	// Note: this loop is intentionally explicit, not range-form. This is
-	// because the body of the loop will append nested footnotes to p.notes and
-	// we need to process those late additions. Range form would only walk over
-	// the fixed initial set.
-	for i := 0; i < len(p.notes); i++ {
-		ref := p.notes[i]
-		p.addChild(ref.footnote)
-		item := ref.footnote.(*ast.ListItem)
-		item.ListFlags = flags | ast.ListTypeOrdered
-		item.RefLink = ref.link
-		if ref.hasBlock {
-			flags |= ast.ListItemContainsBlock
-			p.Block(ref.title)
-		} else {
-			p.Inline(item, bytes.TrimRight(ref.title, " \n"))
+	// The text of a footnote can refer to more footnotes, which are then
+	// appended to p.notes, so repeat this for them. The blocks of all the
+	// footnotes come before their text, as a block can define a reference.
+	for done := 0; done < len(p.notes); {
+		notes := p.notes[done:]
+		done = len(p.notes)
+		for _, ref := range notes {
+			p.addChild(ref.footnote)
+			item := ref.footnote.(*ast.ListItem)
+			item.ListFlags = flags | ast.ListTypeOrdered
+			item.RefLink = ref.link
+			if ref.hasBlock {
+				flags |= ast.ListItemContainsBlock
+				p.Block(ref.title)
+			}
+			flags &^= ast.ListItemBeginningOfList | ast.ListItemContainsBlock
 		}
-		flags &^= ast.ListItemBeginningOfList | ast.ListItemContainsBlock
+		for _, ref := range notes {
+			p.noteNesting = ref.nesting
+			if ref.hasBlock {
+				p.parseInlineContainers(ref.footnote)
+			} else {
+				p.Inline(ref.footnote, bytes.TrimRight(ref.title, " \n"))
+			}
+		}
+		p.noteNesting = 0
 	}
 	above := list.Parent
 	p.tip = above
-
-	p.parseInlineContainers(block, false)
 }
 
-func (p *Parser) parseInlineContainers(root ast.Node, includeTableCells bool) {
+func (p *Parser) parseInlineContainers(root ast.Node) {
 	ast.WalkFunc(root, func(node ast.Node, entering bool) ast.WalkStatus {
 		switch node.(type) {
-		case *ast.Paragraph, *ast.Heading:
-		case *ast.TableCell:
-			if !includeTableCells {
-				return ast.GoToNext
-			}
+		case *ast.Paragraph, *ast.Heading, *ast.TableCell, *ast.Caption:
 		default:
 			return ast.GoToNext
 		}

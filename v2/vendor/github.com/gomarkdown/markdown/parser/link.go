@@ -44,6 +44,17 @@ func referenceID(data []byte, end int, multiline, trimFootnoteMarker bool) []byt
 	return id.Bytes()
 }
 
+// isReference reports whether the link text data[1:end] is the label of a
+// reference or one that ReferenceOverride resolves.
+func (p *Parser) isReference(data []byte, end int, nested bool) bool {
+	if nested && p.ReferenceOverride == nil {
+		return false
+	}
+	multiline := bytes.IndexByte(data[1:end], '\n') >= 0
+	_, ok := p.getRef(string(referenceID(data, end, multiline, false)))
+	return ok
+}
+
 func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 	// no links allowed inside regular links, footnote, and deferred footnotes
 	if p.InsideLink && (offset > 0 && data[offset-1] == '[' || len(data)-1 > offset && data[offset+1] == '^') {
@@ -88,7 +99,6 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 		i                               int
 		noteID                          int
 		title, link, linkID, altContent []byte
-		textHasNl                       = false
 	)
 
 	// Match ']' from the Inline() buffer table so a run of unmatched '[' is
@@ -101,7 +111,6 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 	if txtE < 1 || txtE >= len(data) {
 		return 0, nil
 	}
-	textHasNl = bytes.IndexByte(data[1:txtE], '\n') >= 0
 	i = txtE + 1
 	var footnoteNode ast.Node
 
@@ -122,10 +131,19 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 		}
 	}
 
+	// `[text] (url)` is a link, but in `[text] (an aside)` the parentheses are
+	// text, and so they are after the text of a reference
+	if i > txtE+1 && textutil.ByteAt(data, i, '(') && (t == linkNormal || t == linkImg) {
+		end, l, ti, ok := parseInlineLink(p, data, i)
+		if ok && !bytes.ContainsAny(l, " \t\n\r\f\v") && !p.isReference(data, txtE, nested) {
+			i, link, title, inlineDone = end, l, ti, true
+		}
+	}
+
 	// inline style link
 	switch {
 	case inlineDone:
-	case (t == linkNormal || t == linkImg) && textutil.ByteAt(data, i, '('):
+	case i == txtE+1 && (t == linkNormal || t == linkImg) && textutil.ByteAt(data, i, '('):
 		var ok bool
 		i, link, title, ok = parseInlineLink(p, data, i)
 		if !ok {
@@ -149,6 +167,11 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 
 		// find the reference
 		if linkB == linkE {
+			// Nested [...] cannot match a stored reference label (GHSA-gh59-v2qj-64pw).
+			if nested && p.ReferenceOverride == nil {
+				return 0, nil
+			}
+			textHasNl := bytes.IndexByte(data[1:txtE], '\n') >= 0
 			id = referenceID(data, txtE, textHasNl, false)
 			if !textHasNl {
 				altContentConsidered = true
@@ -174,12 +197,15 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 
 	// shortcut reference style link or reference or inline footnote
 	default:
-		id := referenceID(data, txtE, textHasNl, t == linkDeferredFootnote)
-
-		if t == linkInlineFootnote || t == linkDeferredFootnote {
-			footnoteNode = &ast.ListItem{}
-		}
 		if t == linkInlineFootnote {
+			// The text of a footnote is parsed on its own, so p.nesting
+			// doesn't limit inline footnotes in inline footnotes.
+			if p.noteNesting >= p.maxNesting {
+				return 0, nil
+			}
+			textHasNl := bytes.IndexByte(data[1:txtE], '\n') >= 0
+			id := referenceID(data, txtE, textHasNl, false)
+			footnoteNode = &ast.ListItem{}
 			// create a new reference
 			noteID = len(p.notes) + 1
 
@@ -201,8 +227,9 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 			// Two inline notes with the same text (or the same first
 			// 16 slug characters) get different fragments.
 			ref := &reference{
-				link:  fragment,
-				title: id,
+				link:    fragment,
+				title:   id,
+				nesting: p.noteNesting + 1,
 			}
 			p.addNote(ref, footnoteNode)
 
@@ -210,11 +237,17 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 			title = ref.title
 		} else {
 			// Nested [...] cannot be a stored reference label (labels end at
-			// the first ']'). Skip the map lookup: it cannot match, and doing
-			// it for every nested '[' is quadratic (GHSA-85vw-wvf9-r522).
+			// the first ']'). Skip the newline scan, buffer copy, and map lookup:
+			// it cannot match, and doing them for every nested '[' is quadratic
+			// (GHSA-85vw-wvf9-r522, GHSA-gh59-v2qj-64pw).
 			// Still consult ReferenceOverride, which sees the full inner text.
 			if nested && p.ReferenceOverride == nil {
 				return 0, nil
+			}
+			textHasNl := bytes.IndexByte(data[1:txtE], '\n') >= 0
+			id := referenceID(data, txtE, textHasNl, t == linkDeferredFootnote)
+			if t == linkDeferredFootnote {
+				footnoteNode = &ast.ListItem{}
 			}
 			// find the reference with matching id
 			lr, ok := p.getRef(string(id))
@@ -296,7 +329,7 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 			Title:       unescapeTitle(title),
 		}
 		applyAttribute(image, inlineAttr)
-		ast.AppendChild(image, newTextNode(data[1:txtE]))
+		ast.AppendChild(image, newTextNode(unescapeTitle(data[1:txtE])))
 		return i + 1, image
 
 	case linkInlineFootnote, linkDeferredFootnote:

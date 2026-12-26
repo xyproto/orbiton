@@ -168,6 +168,30 @@ func isNestedListLine(fullLine, chunk []byte, lineCol, nestCols int) bool {
 	return false
 }
 
+// nonHRule returns the length of the suffix of data that starts at the last
+// byte on its first line that cannot be part of a trailing horizontal rule,
+// or 0 if no such byte exists. Removing list markers only shortens data from
+// the front, so while len(rest) >= nonHRule, isHRule(rest) is false.
+func nonHRule(data []byte) int {
+	end := skipUntilChar(data, 0, '\n')
+	var marker byte
+	for i := end - 1; i >= 0; i-- {
+		c := data[i]
+		if c == ' ' {
+			continue
+		}
+		if marker == 0 {
+			if c != '-' && c != '*' && c != '_' {
+				return len(data) - i
+			}
+			marker = c
+		} else if c != marker {
+			return len(data) - i
+		}
+	}
+	return 0
+}
+
 // nestedItemPrefixes skips the markers of any nested list items at the start
 // of data (each followed by spaces, as listItem skips them) and returns the
 // remaining slice, the columns skipped in total, and the columns of the first
@@ -175,9 +199,17 @@ func isNestedListLine(fullLine, chunk []byte, lineCol, nestCols int) bool {
 func nestedItemPrefixes(data []byte, startCol int) (rest []byte, totalCols, firstCols int) {
 	col := startCol
 	rest = data
-	for len(rest) > 0 && !isHRule(rest) {
+	nonRule := -1
+	// content nested deeper than maxNesting is not parsed
+	for depth := 0; depth < maxNesting && len(rest) > 0; depth++ {
 		n := itemPrefix(rest)
 		if n == 0 {
+			break
+		}
+		if nonRule < 0 {
+			nonRule = nonHRule(rest)
+		}
+		if (nonRule == 0 || len(rest) < nonRule) && isHRule(rest) {
 			break
 		}
 		n = textutil.SkipChar(rest, n, ' ')
@@ -301,6 +333,9 @@ func (p *Parser) listItem(data []byte, flags *ast.ListType) int {
 	// leaves a ~~~ fence, a heading, a block quote and a nested item's fence
 	// as text.
 	parseBlocks := false
+	// the columns before the fence that are left after the 4 the item loses.
+	// Inline parsing would keep them in the code.
+	fencePad := 0
 	// A term of a definition list is a single line, so it has no fence.
 	trackFences := p.extensions&FencedCode != 0 && *flags&ast.ListTypeTerm == 0
 	// the first line can start a fence, a heading or a block quote after the
@@ -340,7 +375,7 @@ func (p *Parser) listItem(data []byte, flags *ast.ListType) int {
 	line = i
 
 	// process the following lines
-	containsBlankLine := false
+	blankLines := 0 // right before the current line
 	sublist := 0
 
 gatherlines:
@@ -348,7 +383,7 @@ gatherlines:
 		// if it is an empty line, guess that it is part of this item
 		// and move on to the next line
 		var blank bool
-		if i, blank = nextGatheredLine(data, line, i, &containsBlankLine); blank {
+		if i, blank = nextGatheredLine(data, line, i, &blankLines); blank {
 			quoteActive = false
 			line = i
 			continue
@@ -367,9 +402,9 @@ gatherlines:
 				break gatherlines
 			}
 			if verbatim {
-				if containsBlankLine {
-					containsBlankLine = false
-					raw.WriteByte('\n')
+				writeBlankLines(&raw, &blankLines)
+				if fenceMarker == "" && fencePad > 0 && sublist == 0 {
+					parseBlocks = true
 				}
 				// the lines in the fence lose only the columns before it. So
 				// does the closing line, unless that leaves it indented too
@@ -384,6 +419,7 @@ gatherlines:
 				continue
 			}
 			fenceIndent, fenceNest = indent, 0
+			fencePad = textutil.SkipChar(chunk, 0, ' ')
 			opensFence = fenceMarker != ""
 			if opensFence && sublist == 0 && fenceMarker[0] == '~' {
 				parseBlocks = true
@@ -422,14 +458,14 @@ gatherlines:
 			if indent <= itemIndent {
 				if listTypeChanged(chunk, *flags, definitionItem) {
 					*flags |= ast.ListItemEndOfList
-				} else if containsBlankLine {
+				} else if blankLines > 0 {
 					*flags |= ast.ListItemContainsBlock
 				}
 
 				break gatherlines
 			}
 
-			if containsBlankLine {
+			if blankLines > 0 {
 				*flags |= ast.ListItemContainsBlock
 			}
 
@@ -461,11 +497,18 @@ gatherlines:
 				}
 			}
 
+			// an IAL at the list's own indentation, directly after the
+			// list, belongs to the list: end the list so the block loop
+			// applies it there instead of leaving it in the last item
+		case p.extensions&Attributes != 0 && *flags&ast.ListTypeTerm == 0 && indent <= itemIndent && isAfterBlockIAL(data[line:i]):
+			*flags |= ast.ListItemEndOfList
+			break gatherlines
+
 			// is this a nested prefix heading?
 		case p.isPrefixHeading(chunk), p.isPrefixSpecialHeading(chunk):
 			// if the heading is not indented, it is not nested in the list
 			// and thus ends the list
-			if containsBlankLine && indent < 4 {
+			if blankLines > 0 && indent < 4 {
 				*flags |= ast.ListItemEndOfList
 				break gatherlines
 			}
@@ -482,16 +525,15 @@ gatherlines:
 			*flags |= ast.ListItemEndOfList
 			break gatherlines
 
-		// a fence after an empty line is part of this item if it is
-		// indented to its content
-		case containsBlankLine && opensFence && indent >= contentIndent:
-			raw.WriteByte('\n')
+		// a line after an empty line is part of this item if it is
+		// indented to its content. In a definition list only a fence is.
+		case blankLines > 0 && indent >= contentIndent && (opensFence || *flags&ast.ListTypeDefinition == 0):
 			*flags |= ast.ListItemContainsBlock
 
-		// anything following an empty line is only part
+		// anything else following an empty line is only part
 		// of this item if it is indented 4 spaces
 		// (regardless of the indentation of the beginning of the item)
-		case containsBlankLine && indent < 4:
+		case blankLines > 0 && indent < 4:
 			if *flags&ast.ListTypeDefinition != 0 && i < len(data)-1 {
 				// is the next item still a part of this list? It is if this
 				// line is a term: the next line, or the first one after
@@ -510,17 +552,13 @@ gatherlines:
 			break gatherlines
 
 		// a blank line means this should be parsed as a block
-		case containsBlankLine:
-			raw.WriteByte('\n')
+		case blankLines > 0:
 			*flags |= ast.ListItemContainsBlock
 		}
 
 		// if this line was preceded by one or more blanks,
-		// re-introduce the blank into the buffer
-		if containsBlankLine {
-			containsBlankLine = false
-			raw.WriteByte('\n')
-		}
+		// re-introduce them into the buffer
+		writeBlankLines(&raw, &blankLines)
 
 		// add the line into the working buffer without prefix
 		raw.Write(chunk)

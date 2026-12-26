@@ -208,7 +208,12 @@ func (r *Renderer) CodeBlock(w io.Writer, codeBlock *ast.CodeBlock) {
 // codeBlockElement writes the <pre><code> element of a code block, with its
 // language and block attributes and its escaped text.
 func (r *Renderer) codeBlockElement(w io.Writer, codeBlock *ast.CodeBlock) {
-	attrs := appendLanguageAttr(nil, codeBlock.Info)
+	info := codeBlock.Info
+	// {.go} is go, but CommonMark keeps the dot
+	if !r.commonMark {
+		info = bytes.TrimLeft(info, ". ")
+	}
+	attrs := appendLanguageAttr(nil, info)
 	attrs = coalesceClassAttrs(append(attrs, r.blockAttrs(codeBlock)...))
 	r.Outs(w, "<pre>")
 	r.OutTag(w, "<code", attrs)
@@ -230,6 +235,12 @@ func (r *Renderer) CaptionFigure(w io.Writer, figure *ast.CaptionFigure, enterin
 	var attrs []string
 	if figure.HeadingID != "" {
 		attrs = append(attrs, `id="`+escapeAttr(figure.HeadingID)+`"`)
+	}
+	// The parser gives a captioned code block or quote the attributes of its
+	// figure, and they are written there.
+	inner := ast.AttributeField(ast.GetFirstChild(figure))
+	if inner == nil || *inner != figure.Attribute {
+		attrs = append(attrs, r.blockAttrs(figure, attrNames(attrs)...)...)
 	}
 	r.OutOneOf(w, entering, TagWithAttributes("<figure", attrs), "\n</figure>\n")
 }

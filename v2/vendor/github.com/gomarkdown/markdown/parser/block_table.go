@@ -7,31 +7,18 @@ import (
 	"github.com/gomarkdown/markdown/internal/textutil"
 )
 
-// skipCodeSpan returns the closing backtick index, allowing table scanners to
-// ignore pipes inside code. It returns i when no span starts there.
-func skipCodeSpan(data []byte, i int) int {
+// skipCodeSpan returns the closing backtick index of the code span that starts
+// at data[i], allowing table scanners to ignore pipes inside code. It returns i
+// when no span starts there. The scanners then continue with the next byte, and
+// so try the shorter suffixes of the run like the inline parser.
+func (c *codeSpanIndex) skipCodeSpan(data []byte, i int) int {
 	if data[i] != '`' || isEscape(data, i) {
 		return i
 	}
-	// If no later run reaches the opener length, the inline parser retries
-	// shorter suffixes of the opener, so the longest later run wins.
-	k := textutil.SkipChar(data, i, '`') - i
-	best, bestEnd := 0, i+k-1
-	run := 0
-	for j := i + k; j < len(data); j++ {
-		if data[j] != '`' {
-			run = 0
-			continue
-		}
-		run++
-		if run == k {
-			return j
-		}
-		if run > best {
-			best, bestEnd = run, j
-		}
+	if _, end := c.closer(data, i); end > 0 {
+		return end - 1
 	}
-	return bestEnd
+	return i
 }
 
 // padCell reports whether a row with too few cells can get another empty one,
@@ -47,19 +34,21 @@ func (p *Parser) padCell() bool {
 
 func (p *Parser) tableRow(data []byte, columns []ast.CellAlignFlags, header bool) {
 	p.AddBlock(&ast.TableRow{})
-	col := 0
+	col := 0 // the column of the next cell
 
 	commonMark := p.Opts.Flags&CommonMark != 0
 	i := 0
 	if commonMark {
-		i = textutil.SkipCharN(data, skipHSpace(data, 0), '|', 1)
-	} else {
-		i = textutil.SkipChar(data, 0, '|')
+		i = skipHSpace(data, 0)
 	}
+	// Of the pipes at the start of a row, each one after the first ends an
+	// empty cell: there is no cell before it that could span columns.
+	leading := textutil.SkipChar(data, i, '|')
+	i = textutil.SkipCharN(data, i, '|', 1)
 
 	n := len(data)
-	colspans := 0 // keep track of total colspan in this row.
-	for col = 0; col < len(columns) && i < n; col++ {
+	var codeSpans codeSpanIndex
+	for cells := 0; cells < len(columns) && i < n; cells++ {
 		colspan := 0
 		i = textutil.SkipChar(data, i, ' ')
 
@@ -68,7 +57,7 @@ func (p *Parser) tableRow(data []byte, columns []ast.CellAlignFlags, header bool
 		padding := i >= n || data[i] == '\n'
 
 		for i < n && (data[i] != '|' || isEscape(data, i)) && data[i] != '\n' {
-			i = skipCodeSpan(data, i)
+			i = codeSpans.skipCodeSpan(data, i)
 			i++
 		}
 
@@ -78,7 +67,7 @@ func (p *Parser) tableRow(data []byte, columns []ast.CellAlignFlags, header bool
 		// treats extra pipes as a colspan.
 		for textutil.ByteAt(data, i, '|') && !isEscape(data, i) {
 			i++
-			if commonMark {
+			if commonMark || i <= leading {
 				break
 			}
 			colspan++
@@ -94,26 +83,26 @@ func (p *Parser) tableRow(data []byte, columns []ast.CellAlignFlags, header bool
 
 		block := &ast.TableCell{
 			IsHeader: header,
-			Align:    columns[col],
 			ColSpan:  colspan,
+		}
+		if col < len(columns) {
+			block.Align = columns[col]
+		} else if cellStart == cellEnd {
+			// the row is full; a cell with text is kept anyway
+			continue
 		}
 		content := data[cellStart:cellEnd]
 		if commonMark {
 			content = unescapeTableCellPipes(content)
 		}
 		block.Content = content
-		if cellStart == cellEnd && colspans > 0 {
-			// an empty cell that we should ignore, it exists because of colspan
-			colspans--
-		} else if padding && !p.padCell() {
+		if padding && !p.padCell() {
 			break
-		} else {
-			p.AddBlock(block)
 		}
+		p.AddBlock(block)
 
-		if colspan > 0 {
-			colspans += colspan - 1
-		}
+		// the next cell is in the column after the ones this cell covers
+		col += max(colspan, 1)
 	}
 
 	// pad it out with empty columns to get the right number
@@ -207,8 +196,9 @@ func (p *Parser) tableStart(data []byte) (header []byte, size int, columns []ast
 	}
 	// Scan only the header line: a backtick with no closing delimiter on
 	// this line must not pair with one further down the document.
+	var codeSpans codeSpanIndex
 	for i = 0; i < lineEnd; i++ {
-		i = skipCodeSpan(data[:lineEnd], i)
+		i = codeSpans.skipCodeSpan(data[:lineEnd], i)
 
 		if data[i] == '|' && !isEscape(data, i) {
 			colCount++
@@ -256,7 +246,20 @@ func (p *Parser) tableStart(data []byte) (header []byte, size int, columns []ast
 	}
 
 	size, columns = p.tableDelimiter(data, i, colCount)
+	if header == nil && size > 0 && !p.startsWithTableRow(data[size:]) {
+		// Only a delimiter row is text, which an empty table would drop.
+		return nil, 0, nil
+	}
 	return header, size, columns
+}
+
+// startsWithTableRow reports whether the line at data is a row of a table body.
+func (p *Parser) startsWithTableRow(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	pipes := bytes.Count(data[:skipUntilChar(data, 0, '\n')], []byte("|"))
+	return !p.tableRowEnds(data, pipes)
 }
 
 // tableDelimiter parses the delimiter row at data[i:], which must have
@@ -391,8 +394,7 @@ func (p *Parser) table(data []byte) int {
 		return i
 	}
 	if captionContent, id, consumed := parseCaption(data[i:], []byte(captionTable)); consumed > 0 {
-		caption := &ast.Caption{}
-		p.Inline(caption, captionContent)
+		caption := &ast.Caption{Container: ast.Container{Content: captionContent}}
 
 		// Some switcheroo to re-insert the parsed table as a child of the captionfigure.
 		figure := &ast.CaptionFigure{}
@@ -409,6 +411,10 @@ func (p *Parser) table(data []byte) int {
 
 		p.addChild(figure)
 		p.Finalize(figure)
+		// not earlier: p.tip was in the old table until here
+		for _, child := range children {
+			child.SetParent(table2)
+		}
 
 		i += consumed
 	}

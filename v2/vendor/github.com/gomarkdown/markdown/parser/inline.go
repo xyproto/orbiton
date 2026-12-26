@@ -43,8 +43,8 @@ func (p *Parser) Inline(currBlock ast.Node, data []byte) {
 	prevNextGt := p.nextGt
 	prevNextCommentEnd := p.nextCommentEnd
 	// Reset codeSpans completely so a nested call cannot reuse the caller's
-	// closers slice or hit a stale buf entry with a nil slice.
-	p.codeSpans = codeSpanCache{}
+	// index.
+	p.codeSpans = codeSpanIndex{}
 	p.brackets = bracketTable{data: data}
 	p.citationBrackets = delimiterTable{data: data, open: '[', close: ']', escapePrevious: true}
 	p.parens = delimiterTable{data: data, open: '(', close: ')', honorEscapes: true}
@@ -196,13 +196,16 @@ func math(_ *Parser, data []byte, offset int) (int, ast.Node) {
 		return 0, nil
 	}
 
-	// find next '$'
-	var end int
-	for end = 1; end < len(data) && data[end] != '$'; end++ {
-	}
+	// find next '$' that is not escaped
+	end := skipUntilUnescapedChar(data, 1, '$')
 
 	// no matching $
 	if end == len(data) {
+		return 0, nil
+	}
+
+	// like Pandoc, a '$' before a digit doesn't end math: "$5 and $10"
+	if textutil.SkipDigits(data, end+1) > end+1 {
 		return 0, nil
 	}
 

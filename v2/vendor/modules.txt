@@ -42,7 +42,7 @@ github.com/felixge/fgtrace/internal
 ## explicit; go 1.23
 github.com/fsnotify/fsnotify
 github.com/fsnotify/fsnotify/internal
-# github.com/gomarkdown/markdown v0.0.0-20261225113351-cac26e0d4f3d
+# github.com/gomarkdown/markdown v0.0.0-20261226123931-078dc4ae7220
 ## explicit; go 1.22
 github.com/gomarkdown/markdown
 github.com/gomarkdown/markdown/ast
@@ -147,7 +147,7 @@ github.com/xyproto/oksvg
 # github.com/xyproto/palgen v1.7.3
 ## explicit; go 1.25.1
 github.com/xyproto/palgen
-# github.com/xyproto/slay v1.3.21
+# github.com/xyproto/slay v1.3.22
 ## explicit; go 1.25.1
 github.com/xyproto/slay
 # github.com/xyproto/syntax v1.14.16

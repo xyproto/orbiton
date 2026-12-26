@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 
 	"github.com/gomarkdown/markdown/ast"
@@ -20,6 +21,15 @@ func (r *Renderer) RenderHeader(w io.Writer, doc ast.Node) {
 	r.footnoteFirstRef = nil
 	root, ok := doc.(*ast.Document)
 	r.commonMark = ok && root.CommonMark
+	if ok {
+		// Not for other nodes: they can be parts of one document that are
+		// rendered one by one.
+		r.documentMatter = ast.DocumentMatterNone
+		r.lastOutputLen = 0
+		if r.sr != nil {
+			r.sr.inSingleQuote, r.sr.inDoubleQuote = false, false
+		}
+	}
 	r.writeDocumentHeader(w)
 	if r.Opts.Flags&TOC != 0 {
 		r.writeTOC(w, doc)
@@ -54,7 +64,9 @@ func (r *Renderer) writeDocumentHeader(w io.Writer) {
 	var title bytes.Buffer
 	EscapeHTML(&title, []byte(r.Opts.Title))
 	if r.Opts.Flags&Smartypants != 0 {
-		r.sr.process(w, title.Bytes(), ' ')
+		// A title cannot hold markup either, so a smart fraction in it
+		// must not write <sup> and <sub> tags.
+		r.sr.processPlain(w, title.Bytes(), ' ')
 	} else {
 		title.WriteTo(w)
 	}
@@ -85,6 +97,10 @@ func writeHeadLink(w io.Writer, rel, typ, href, ending string) {
 func closeTOCLevels(buf *bytes.Buffer, n int) {
 	buf.WriteString(strings.Repeat("</li>\n</ul>", n))
 }
+
+// anchorTagRe matches an HTMLSpan that is an <a> or </a> tag, or a URL and the
+// closing tag, which the parser puts in one span: http://a.com</a>.
+var anchorTagRe = regexp.MustCompile(`(?is)^</?a[\s/>].*|^([^<]+)</a>$`)
 
 func (r *Renderer) writeTOC(w io.Writer, doc ast.Node) {
 	var buf bytes.Buffer
@@ -129,6 +145,14 @@ func (r *Renderer) writeTOC(w io.Writer, doc ast.Node) {
 				return ast.GoToNext
 			case *ast.Citation, *ast.CrossReference, *ast.Index:
 				return ast.SkipChildren
+			case *ast.HTMLSpan:
+				// the same for a raw link or an anchor such as <a name="x"></a>
+				span := *node
+				span.Literal = anchorTagRe.ReplaceAll(node.Literal, []byte("$1"))
+				if len(span.Literal) == 0 {
+					return ast.GoToNext
+				}
+				return r.RenderNode(&buf, &span, entering)
 			}
 			return r.RenderNode(&buf, node, entering)
 		}

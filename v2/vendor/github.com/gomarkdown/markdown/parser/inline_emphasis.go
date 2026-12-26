@@ -83,17 +83,24 @@ func emphasis(p *Parser, data []byte, offset int) (int, ast.Node) {
 }
 
 // linkDestinationEnd returns the index after a link destination (a) at data[i],
-// or 0 if there isn't one or it isn't a single word.
+// or 0 if there isn't one or it isn't a single word. Parentheses in it must be
+// balanced.
 func linkDestinationEnd(data []byte, i int) int {
 	if data[i] != '(' {
 		return 0
 	}
+	depth := 1
 	for i++; i < len(data) && !IsSpace(data[i]); i++ {
 		switch data[i] {
-		case '(', '[':
+		case '[':
 			return 0
+		case '(':
+			depth++
 		case ')':
-			return i + 1
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
 		}
 	}
 	return 0
@@ -133,12 +140,6 @@ func findEmphChar(p *Parser, data []byte, base int, c byte) int {
 		return at
 	}
 	foundAt := func(i int) int { return done(base + i) }
-	foundOrNot := func(i int) int {
-		if i == 0 {
-			return done(-1)
-		}
-		return foundAt(i)
-	}
 	i := 0
 	for i < len(data) {
 		if memo {
@@ -179,46 +180,36 @@ func findEmphChar(p *Parser, data []byte, base int, c byte) int {
 				i++
 			}
 		} else if data[i] == '`' {
-			// skip a code span
-			tmpI := 0
-			i++
-			for i < len(data) && data[i] != '`' {
-				if tmpI == 0 && data[i] == c {
-					tmpI = i
+			// skip a code span; without a closing run the backtick is text.
+			// Searches from different places meet here, so this place is
+			// remembered too.
+			buf, offset := data, i
+			if memo {
+				buf, offset = p.brackets.data, base+i
+				if at, ok := p.brackets.emphFinds[emphFind{offset, c}]; ok {
+					return done(at)
 				}
+				visited = append(visited, offset)
+			}
+			if _, end := p.brackets.codeSpans.closer(buf, offset); end > 0 {
+				i += end - offset
+			} else {
 				i++
 			}
-			if i >= len(data) {
-				return foundOrNot(tmpI)
-			}
-			i++
 		} else if data[i] == '[' {
-			// skip a link
-			tmpI := 0
+			// skip a link. If it isn't one, the search goes on after the '['.
 			open := i
 			closeAt, _, found := p.brackets.lookup(base + open)
-			end := len(p.brackets.data)
-			if found {
-				end = closeAt
-			}
-			if emphAt, ok := p.brackets.firstEmphasis(base+open+1, end, c); ok {
-				tmpI = emphAt - base
-			}
 			if !found {
-				return foundOrNot(tmpI)
+				i = open + 1
+				continue
 			}
-			close := closeAt - base
-			i = close + 1
+			i = closeAt - base + 1
 			for i < len(data) && (data[i] == ' ' || data[i] == '\n') {
 				i++
 			}
-			if i >= len(data) {
-				return foundOrNot(tmpI)
-			}
-			if data[i] != '[' && data[i] != '(' { // not a link
-				if tmpI > 0 {
-					return foundOrNot(tmpI)
-				}
+			if i >= len(data) || data[i] != '[' && data[i] != '(' {
+				i = open + 1
 				continue
 			}
 			if end := linkDestinationEnd(data, i); end > 0 {
@@ -228,13 +219,14 @@ func findEmphChar(p *Parser, data []byte, base int, c byte) int {
 			cc := data[i]
 			i++
 			for i < len(data) && data[i] != cc {
-				if tmpI == 0 && data[i] == c {
+				if data[i] == c {
 					return foundAt(i)
 				}
 				i++
 			}
 			if i >= len(data) {
-				return foundOrNot(tmpI)
+				i = open + 1
+				continue
 			}
 			i++
 		}
@@ -243,13 +235,14 @@ func findEmphChar(p *Parser, data []byte, base int, c byte) int {
 }
 
 // atWordBoundary returns true if what comes after data is not inside a word:
-// data is empty or ends with a space or punctuation.
+// data is empty or ends with a space, punctuation or a symbol.
 func atWordBoundary(data []byte) bool {
 	if len(data) == 0 || IsSpace(data[len(data)-1]) {
 		return true
 	}
 	_, size := utf8.DecodeLastRune(data)
-	return IsPunctuation2(data[len(data)-size:])
+	last := data[len(data)-size:]
+	return IsPunctuation2(last) || startsWithSymbol(last)
 }
 
 // helperEmphasis parses single emphasis, data starts after its opener. inWord
@@ -287,7 +280,8 @@ func helperEmphasis(p *Parser, data []byte, c byte, inWord bool) (int, ast.Node)
 		if data[i] == c && !IsSpace(data[i-1]) {
 			if p.extensions&NoIntraEmphasis != 0 {
 				rest := data[i+1:]
-				if !(len(rest) == 0 || IsSpace(rest[0]) || IsPunctuation2(rest)) {
+				// a symbol doesn't close an opener inside a word: 5*€3 and 4*€2
+				if !(len(rest) == 0 || IsSpace(rest[0]) || IsPunctuation2(rest) || !inWord && startsWithSymbol(rest)) {
 					// After punctuation it can open emphasis, so what is before
 					// it is not closed: _a (_b_. Inside a word it is text, but
 					// an opener that is inside a word too doesn't get past it.
@@ -318,6 +312,11 @@ func helperEmphasis(p *Parser, data []byte, c byte, inWord bool) (int, ast.Node)
 
 func helperDoubleEmphasis(p *Parser, data []byte, c byte) (int, ast.Node) {
 	i := 0
+
+	// skip one symbol if coming from emph3, as it detected a single emphasis case
+	if len(data) > 0 && data[0] == c {
+		i = 1
+	}
 
 	searches := p.emphSearches(data, c, true)
 	defer searches.done()

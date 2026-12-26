@@ -44,6 +44,11 @@ func (p *Parser) prefixedBlockContent(data []byte, prefix string) ([]byte, int) 
 			for range pad {
 				raw.WriteByte(' ')
 			}
+		} else if fenceMarker == "" && beg > 0 && p.extensions&Attributes != 0 && isAfterBlockIAL(content) {
+			// an IAL directly after the block belongs to the block, not
+			// to the paragraph inside it: leave it for the block loop
+			end = beg
+			break
 		} else if fenceMarker == "" && terminatesPrefixedBlock(data, beg, end, hasPrefix) {
 			break
 		}
@@ -116,8 +121,7 @@ func (p *Parser) quote(data []byte) int {
 	if p.extensions&Mmark != 0 {
 		if captionContent, id, consumed := parseCaption(data[end:], []byte(captionQuote)); consumed > 0 {
 			figure := &ast.CaptionFigure{HeadingID: id}
-			caption := &ast.Caption{}
-			p.Inline(caption, captionContent)
+			caption := &ast.Caption{Container: ast.Container{Content: captionContent}}
 
 			p.AddBlock(figure)
 			block := &ast.BlockQuote{Container: ast.Container{Attribute: figure.Attribute}}

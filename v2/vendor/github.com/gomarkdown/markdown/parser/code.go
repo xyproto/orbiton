@@ -32,10 +32,10 @@ func isFenceLine(data []byte, syntax *string, oldmarker string) (end int, marker
 	// if we just read the beginning marker, read the syntax
 	if oldmarker == "" {
 		// A run of as many backticks later on the line closes a code span
-		// that the marker opens. A shorter run is part of the info string,
-		// as in ``` a`b, which CommonMark doesn't allow but which was a
-		// fence before.
-		if c == '`' && closesCodeSpanOnLine(data, i, size) {
+		// that the marker opens, and a longer run is no info string either.
+		// A shorter run is part of the info string, as in ``` a`b, which
+		// CommonMark doesn't allow but which was a fence before.
+		if c == '`' && hasBacktickRunOnLine(data, i, size) {
 			return 0, ""
 		}
 
@@ -65,9 +65,9 @@ func isFenceLine(data []byte, syntax *string, oldmarker string) (end int, marker
 	return i + 1, marker // Take newline into account.
 }
 
-// closesCodeSpanOnLine reports whether a run of at least n backticks is in
-// the line that data[i:] starts.
-func closesCodeSpanOnLine(data []byte, i, n int) bool {
+// hasBacktickRunOnLine reports whether a run of at least n backticks is in the
+// line that data[i:] starts.
+func hasBacktickRunOnLine(data []byte, i, n int) bool {
 	run := 0
 	for ; i < len(data) && data[i] != '\n'; i++ {
 		if data[i] != '`' {
@@ -169,8 +169,7 @@ func (p *Parser) fencedCodeBlock(data []byte, doRender bool) int {
 	if p.extensions&Mmark != 0 {
 		if captionContent, id, consumed := parseCaption(data[beg:], []byte(captionFigure)); consumed > 0 {
 			figure := &ast.CaptionFigure{HeadingID: id}
-			caption := &ast.Caption{}
-			p.Inline(caption, captionContent)
+			caption := &ast.Caption{Container: ast.Container{Content: captionContent}}
 
 			p.AddBlock(figure)
 			codeBlock.Attribute = figure.Attribute

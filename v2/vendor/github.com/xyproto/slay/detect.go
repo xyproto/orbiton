@@ -165,6 +165,7 @@ type Project struct {
 	HasFS             bool
 	HasExperimentalFS bool // detected from #include <experimental/filesystem>
 	HasThreads        bool
+	HasWin16          bool
 	HasWin64          bool   // detected from #include <windows.h>
 	HasWatcom         bool   // detected from #include <i86.h>
 	HasGBA            bool   // detected from #include <tonc.h> or <gba.h>
@@ -264,6 +265,11 @@ func detectProject() Project {
 		}
 	}
 
+	if p.HasWatcom && p.HasWin64 {
+		p.HasWin16 = true
+		p.HasWin64 = false
+	}
+
 	// Verify HasWin64 using the C preprocessor: if windows.h is only
 	// included inside #ifdef _WIN32 guards, it won't survive preprocessing
 	// on non-Windows hosts, so we should not treat this as a win64 project.
@@ -272,7 +278,7 @@ func detectProject() Project {
 	}
 
 	// Collect external includes from all sources and project headers
-	p.Includes = collectExternalIncludes(allFiles, p.HasWin64)
+	p.Includes = collectExternalIncludes(allFiles, p.HasWin64 || p.HasWin16)
 	if slices.Contains(p.Includes, "gtk/gtk.h") || slices.Contains(p.Includes, "vte/vte.h") {
 		p.GtkVersion = detectGtkVersion(allFiles)
 	}

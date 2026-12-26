@@ -161,7 +161,13 @@ func (r *Renderer) Text(w io.Writer, text *ast.Text) {
 	if r.Opts.Flags&Smartypants != 0 {
 		r.textBuf.Reset()
 		EscapeHTML(&r.textBuf, text.Literal)
-		r.sr.process(w, r.textBuf.Bytes(), smartPrevByte(text))
+		if r.DisableTags > 0 {
+			// Alt text is an attribute value, so it cannot hold the
+			// <sup> and <sub> of a smart fraction.
+			r.sr.processPlain(w, r.textBuf.Bytes(), smartPrevByte(text))
+		} else {
+			r.sr.process(w, r.textBuf.Bytes(), smartPrevByte(text))
+		}
 	} else {
 		// The parsers decode entities, so an entity left in the text, even of
 		// a link, was escaped and is shown as written.
@@ -241,8 +247,9 @@ func (r *Renderer) linkExit(w io.Writer, link *ast.Link) {
 
 // Link writes ast.Link node
 func (r *Renderer) Link(w io.Writer, link *ast.Link, entering bool) {
-	// mark it but don't link it if it is not a safe link: no smartypants
-	if needSkipLink(r, link.Destination) {
+	// mark it but don't link it if it is not a safe link: no smartypants.
+	// The destination of a footnote reference is the footnote's name, not a URL.
+	if link.NoteID == 0 && needSkipLink(r, link.Destination) {
 		r.OutOneOf(w, entering, "<tt>", "</tt>")
 		return
 	}
@@ -408,7 +415,8 @@ func (r *Renderer) RenderNode(w io.Writer, node ast.Node, entering bool) ast.Wal
 		EscapeHTML(w, node.Literal)
 		r.Outs(w, `\)</span>`)
 	case *ast.MathBlock:
-		r.OutOneOf(w, entering, `<p><span class="math display">\[`, `\]</span></p>`)
+		tag := TagWithAttributes("<p", r.blockAttrs(node))
+		r.OutOneOf(w, entering, tag+`<span class="math display">\[`, `\]</span></p>`)
 		if entering {
 			EscapeHTML(w, node.Literal)
 		}

@@ -21,6 +21,10 @@ type SPRenderer struct {
 	inDoubleQuote bool
 	callbacks     [256]smartCallback
 	tmp           bytes.Buffer // reused by Process for each callback's output
+	// plainText is set while writing text that cannot contain markup, such
+	// as image alt text or a document title. A fraction then keeps its
+	// &frasl; but drops the <sup> and <sub> around it.
+	plainText bool
 }
 
 func wordBoundary(c byte) bool { return c == 0 || isSpace(c) || isPunctuation(c) }
@@ -31,6 +35,15 @@ func byteAt(text []byte, i int) byte {
 		return 0
 	}
 	return text[i]
+}
+
+// dashes are the en dash and the em dash. A quote next to one is treated like a
+// quote next to "--".
+var dashes = [...][]byte{[]byte("–"), []byte("—")}
+
+// hasDash reports whether text has a dash at the end that match looks at.
+func hasDash(text []byte, match func(text, dash []byte) bool) bool {
+	return match(text, dashes[0]) || match(text, dashes[1])
 }
 
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
@@ -199,7 +212,11 @@ func (r *SPRenderer) smartDoubledQuote(out *bytes.Buffer, previousChar byte, tex
 // quoteToken writes the quote mark that the n-byte token at the start of
 // text stands for, and returns n-1, the bytes it used after text[0].
 func quoteToken(out *bytes.Buffer, previous byte, text []byte, n int, quote byte, isOpen *bool, addNBSP bool) int {
-	smartQuote(out, previous, byteAt(text, n), quote, isOpen, addNBSP)
+	next := byteAt(text, n)
+	if hasDash(text[n:], bytes.HasPrefix) {
+		next = '-'
+	}
+	smartQuote(out, previous, next, quote, isOpen, addNBSP)
 	return n - 1
 }
 
@@ -235,11 +252,19 @@ func (r *SPRenderer) smartNumberGeneric(out *bytes.Buffer, previousChar byte, te
 			return 0
 		}
 		if len(text) == denEnd || wordBoundary(text[denEnd]) && text[denEnd] != '/' {
-			out.WriteString("<sup>")
+			if !r.plainText {
+				out.WriteString("<sup>")
+			}
 			out.Write(text[:numEnd])
-			out.WriteString("</sup>&frasl;<sub>")
+			if r.plainText {
+				out.WriteString("&frasl;")
+			} else {
+				out.WriteString("</sup>&frasl;<sub>")
+			}
 			out.Write(text[denStart:denEnd])
-			out.WriteString("</sub>")
+			if !r.plainText {
+				out.WriteString("</sub>")
+			}
 			return denEnd - 1
 		}
 	}
@@ -325,6 +350,14 @@ func (r *SPRenderer) Process(w io.Writer, text []byte) {
 	r.process(w, text, 0)
 }
 
+// processPlain is process for text that cannot contain markup, such as
+// image alt text or a document title.
+func (r *SPRenderer) processPlain(w io.Writer, text []byte, previous byte) {
+	r.plainText = true
+	r.process(w, text, previous)
+	r.plainText = false
+}
+
 // process is Process for text that comes after the character previous, or 0
 // if that is not known.
 func (r *SPRenderer) process(w io.Writer, text []byte, previous byte) {
@@ -336,6 +369,10 @@ func (r *SPRenderer) process(w io.Writer, text []byte, previous byte) {
 			}
 			if i > 0 {
 				previous = text[i-1]
+				// but 5/12–5/20 is a range of dates, not a fraction
+				if !isDigit(text[i]) && hasDash(text[:i], bytes.HasSuffix) {
+					previous = '-'
+				}
 			}
 			r.tmp.Reset()
 			i += action(&r.tmp, previous, text[i:])
