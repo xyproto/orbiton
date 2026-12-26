@@ -34,7 +34,7 @@ var (
 	// ImageExts lists file extensions handled by the image preview path.
 	ImageExts = map[string]bool{
 		".png": true, ".jpg": true, ".jpeg": true, ".gif": true,
-		".svg": true, ".qoi": true, ".ico": true,
+		".svg": true, ".qoi": true, ".ico": true, ".jxl": true,
 		".bmp": true, ".webp": true, ".tiff": true, ".tif": true,
 	}
 

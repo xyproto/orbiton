@@ -1,6 +1,7 @@
 package imagepreview
 
 import (
+	"bytes"
 	"errors"
 	"image"
 	"image/color"
@@ -8,6 +9,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -19,7 +21,8 @@ import (
 )
 
 // LoadImage loads an image and converts it to *image.NRGBA.
-// PNG, JPEG, ICO, GIF, BMP, WebP, QOI and TIFF images are supported.
+// PNG, JPEG, ICO, GIF, BMP, WebP, QOI and TIFF images are supported,
+// and JPEG XL if djxl is installed.
 func LoadImage(filename string) (*image.NRGBA, error) {
 	f, err := os.Open(filename)
 	if err != nil {
@@ -37,6 +40,8 @@ func LoadImage(filename string) (*image.NRGBA, error) {
 		img, err = ico.Decode(f)
 	case ".jpg", ".jpeg":
 		img, err = jpeg.Decode(f)
+	case ".jxl":
+		img, err = decodeJXL(filename)
 	case ".png":
 		img, err = png.Decode(f)
 	case ".qoi":
@@ -53,6 +58,18 @@ func LoadImage(filename string) (*image.NRGBA, error) {
 		return nImage, nil
 	}
 	return ConvertToNRGBA(img)
+}
+
+func decodeJXL(filename string) (image.Image, error) {
+	path, err := filepath.Abs(filename)
+	if err != nil {
+		return nil, err
+	}
+	data, err := exec.Command("djxl", path, "-", "--output_format", "png").Output()
+	if err != nil {
+		return nil, err
+	}
+	return png.Decode(bytes.NewReader(data))
 }
 
 // ConvertToNRGBA converts the given image.Image to *image.NRGBA.

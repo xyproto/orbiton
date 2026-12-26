@@ -74,7 +74,7 @@ func sixelSpeedCacheFile() string {
 	h := fnv.New64a()
 	fmt.Fprintf(h, "%s\n%s\n%d\n", env.Str("TERM"), env.Str("TERM_PROGRAM"), runtime.NumCPU())
 	if data, err := os.ReadFile("/proc/cpuinfo"); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
+		for line := range strings.SplitSeq(string(data), "\n") {
 			if strings.HasPrefix(line, "model name") {
 				fmt.Fprintln(h, line)
 				break

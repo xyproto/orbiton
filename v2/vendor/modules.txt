@@ -42,7 +42,7 @@ github.com/felixge/fgtrace/internal
 ## explicit; go 1.23
 github.com/fsnotify/fsnotify
 github.com/fsnotify/fsnotify/internal
-# github.com/gomarkdown/markdown v0.0.0-20261226123931-078dc4ae7220
+# github.com/gomarkdown/markdown v0.0.0-20261226210230-f7f645aedc71
 ## explicit; go 1.22
 github.com/gomarkdown/markdown
 github.com/gomarkdown/markdown/ast
@@ -123,7 +123,7 @@ github.com/xyproto/globi
 # github.com/xyproto/iferr v1.1.0
 ## explicit; go 1.19
 github.com/xyproto/iferr
-# github.com/xyproto/imagepreview v1.2.4
+# github.com/xyproto/imagepreview v1.3.0
 ## explicit; go 1.26.0
 github.com/xyproto/imagepreview
 # github.com/xyproto/javasig v1.0.3
