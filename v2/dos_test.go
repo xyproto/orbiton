@@ -39,3 +39,20 @@ func TestIsDOSAssembly(t *testing.T) {
 		t.Error("Linux assembly should not be detected as DOS assembly")
 	}
 }
+
+func TestWindowsExecutable(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "win16")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(dir, "main.c")
+	if got := windowsExecutable(dir, source); got != "" {
+		t.Errorf("expected no executable, got %q", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "win16.exe"), []byte("MZ"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := windowsExecutable(dir, source); got != "win16.exe" {
+		t.Errorf("windowsExecutable returned %q", got)
+	}
+}

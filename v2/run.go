@@ -209,6 +209,11 @@ func (e *Editor) Run() (string, bool, error) {
 			exe := slay.MakefileRunProgram(sourceDir)
 			if exe == "" || !files.IsFile(filepath.Join(sourceDir, exe)) {
 				exe = e.exeName(e.filename, true)
+				if !files.IsFile(filepath.Join(sourceDir, exe)) {
+					if winExe := windowsExecutable(sourceDir, sourceFilename); winExe != "" {
+						exe = winExe
+					}
+				}
 			}
 			cmd = exec.Command(filepath.Join(sourceDir, exe))
 		}
@@ -597,6 +602,16 @@ func dosExecutable(sourceDir, sourceFilename string) string {
 			if exe := filepath.Join(sourceDir, name+ext); isDOSExecutable(exe) {
 				return exe
 			}
+		}
+	}
+	return ""
+}
+
+func windowsExecutable(sourceDir, sourceFilename string) string {
+	firstName := strings.TrimSuffix(filepath.Base(sourceFilename), filepath.Ext(sourceFilename))
+	for _, name := range []string{filepath.Base(sourceDir), firstName, "main"} {
+		if exe := name + ".exe"; files.IsFile(filepath.Join(sourceDir, exe)) {
+			return exe
 		}
 	}
 	return ""
