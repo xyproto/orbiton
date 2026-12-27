@@ -1676,8 +1676,7 @@ func (e *Editor) handleLSPCompletion(c *vt.Canvas, status *StatusBar, tty *vt.TT
 			status.SetMessage(msg)
 			status.Show(c, e)
 		}
-		const cursorAfterText = true
-		quitSpinner = e.Spinner(c, tty, "", "Canceled", 750*time.Millisecond, e.MenuTextColor, cursorAfterText)
+		quitSpinner = e.Spinner(c, tty, "", "Canceled", 750*time.Millisecond, e.MenuTextColor, spinnerAfterText)
 		spinnerActive = true
 	}
 

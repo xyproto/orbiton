@@ -508,8 +508,7 @@ func (e *Editor) Load(c *vt.Canvas, tty *vt.TTY, fnord FilenameOrData) (string, 
 	)
 
 	// Start a spinner, in a short while
-	const cursorAfterText = false
-	quitChan := e.Spinner(c, tty, fmt.Sprintf("Reading %s... ", fnord.filename), fmt.Sprintf("reading %s: stopped by user", fnord.filename), 200*time.Millisecond, e.ItalicsColor, cursorAfterText)
+	quitChan := e.Spinner(c, tty, fmt.Sprintf("Reading %s... ", fnord.filename), fmt.Sprintf("reading %s: stopped by user", fnord.filename), 200*time.Millisecond, e.ItalicsColor, spinnerUpperLeft)
 
 	// Stop the spinner at the end of the function
 	defer func() {

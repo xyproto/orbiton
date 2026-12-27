@@ -215,15 +215,22 @@ func (e *Editor) SaveAs(c *vt.Canvas, tty *vt.TTY, filename string) error {
 		}
 
 		// Start a spinner, in a short while
-		const cursorAfterText = false
-		quitChan := e.Spinner(c, tty, fmt.Sprintf("Saving %s... ", filename), fmt.Sprintf("saving %s: stopped by user", filename), 200*time.Millisecond, e.ItalicsColor, cursorAfterText)
+		const spinnerDelay = 200 * time.Millisecond
+		spinnerStart := time.Now()
+		quitChan := e.Spinner(c, tty, fmt.Sprintf("Saving %s... ", filename), fmt.Sprintf("saving %s: stopped by user", filename), spinnerDelay, e.ItalicsColor, spinnerBottomLine)
+		stopSpinner := func() {
+			quitChan <- true
+			if c != nil && !e.bookGraphicalMode() && time.Since(spinnerStart) >= spinnerDelay {
+				c.RedrawFull()
+			}
+		}
 
 		// Prepare gzipped data
 		if strings.HasSuffix(filename, ".gz") {
 			var err error
 			data, err = gZipData(data)
 			if err != nil {
-				quitChan <- true
+				stopSpinner()
 				restoreChanged()
 				return err
 			}
@@ -232,7 +239,7 @@ func (e *Editor) SaveAs(c *vt.Canvas, tty *vt.TTY, filename string) error {
 		// Save the file and return any errors
 		if err := writeFileSafely(filename, data, fileMode); err != nil {
 			// Stop the spinner and return
-			quitChan <- true
+			stopSpinner()
 			restoreChanged()
 			return err
 		}
@@ -259,7 +266,7 @@ func (e *Editor) SaveAs(c *vt.Canvas, tty *vt.TTY, filename string) error {
 		}
 
 		// Stop the spinner
-		quitChan <- true
+		stopSpinner()
 
 	}
 

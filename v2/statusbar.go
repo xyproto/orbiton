@@ -44,6 +44,8 @@ type StatusBar struct {
 // Used for keeping track of how many status messages are lined up to be cleared
 var statusBeingShown int
 
+var lastDrawnStatus atomic.Pointer[string]
+
 // statusMsgGen is incremented whenever sb.msg changes,
 // so that auto-clear goroutines only clear the message they were spawned for.
 var statusMsgGen atomic.Int64
@@ -92,6 +94,9 @@ func (sb *StatusBar) Draw(c *vt.Canvas, offsetY int) {
 		}
 	}
 
+	msg := sb.msg
+	lastDrawnStatus.Store(&msg)
+
 	if sb.IsError() {
 		mut.RLock()
 		c.Write(uint(msgX), h, sb.errfg, sb.errbg, sb.msg)
@@ -115,6 +120,20 @@ func (sb *StatusBar) Draw(c *vt.Canvas, offsetY int) {
 	mut.Lock()
 	sb.offsetY = offsetY
 	mut.Unlock()
+}
+
+func statusMessageOnRow(c *vt.Canvas, y uint) bool {
+	drawn := lastDrawnStatus.Load()
+	if drawn == nil || strings.TrimSpace(*drawn) == "" {
+		return false
+	}
+	var row strings.Builder
+	for x := range c.W() {
+		if r, err := c.At(x, y); err == nil && r != 0 {
+			row.WriteRune(r)
+		}
+	}
+	return strings.Contains(row.String(), *drawn)
 }
 
 // SetMessage will change the status bar message.
