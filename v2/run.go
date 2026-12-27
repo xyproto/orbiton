@@ -315,7 +315,7 @@ func (e *Editor) Run() (string, bool, error) {
 	allEnv = append(allEnv, "NO_COLOR=1")
 
 	// Set the command environment to the parent environment + changes
-	cmd.Env = allEnv
+	cmd.Env = append(cmd.Env, allEnv...)
 
 	// For Python, save the run command
 	if e.mode == mode.Python {
@@ -648,9 +648,10 @@ func dosboxCommand(exe string) *exec.Cmd {
 		if name == "dosbox-x" {
 			args = append(args, "-fastlaunch")
 		}
-		args = append(args, exe, "-exit")
+		args = append(args, "-fullscreen", exe, "-exit")
 		cmd := exec.Command(p, args...)
 		cmd.Dir = filepath.Dir(exe)
+		cmd.Env = []string{"TINYHAT_HOTKEYS=0"}
 		return cmd
 	}
 	return nil
