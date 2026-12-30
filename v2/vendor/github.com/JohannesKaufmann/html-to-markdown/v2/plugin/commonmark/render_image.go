@@ -1,30 +1,33 @@
 package commonmark
 
 import (
-	"bytes"
 	"strings"
 
 	"github.com/JohannesKaufmann/dom"
 	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/internal/escape"
 	"github.com/JohannesKaufmann/html-to-markdown/v2/internal/textutils"
 	"golang.org/x/net/html"
 )
 
-func escapeAlt(altString string) string {
-	alt := []byte(altString)
+var altReplacer = strings.NewReplacer(
+	`[`, `\[`,
+	`]`, `\]`,
+)
 
-	var buf bytes.Buffer
-	for i := range alt {
-		if alt[i] == '[' || alt[i] == ']' {
-			prevIndex := i - 1
-			if prevIndex < 0 || alt[prevIndex] != '\\' {
-				buf.WriteRune('\\')
-			}
-		}
-		buf.WriteByte(alt[i])
+// The alt description will be placed between two square brackets `[alt]`
+// so make sure that those characters are escaped.
+func escapeAlt(ctx converter.Context, alt string) string {
+	content := escape.EscapeBackslashes([]byte(escape.EscapeHTML(alt)))
+	alt = altReplacer.Replace(string(content))
+
+	// The alt is parsed as markdown, so "*new*" would lose the asterisks.
+	// Like in the normal text, the UnEscapers decide if the escaping is needed.
+	for _, char := range []string{"*", "_", "`", "~"} {
+		alt = strings.ReplaceAll(alt, char, string(ctx.EscapeContent([]byte(char))))
 	}
 
-	return buf.String()
+	return alt
 }
 
 func (c *commonmark) renderImage(ctx converter.Context, w converter.Writer, n *html.Node) converter.RenderStatus {
@@ -37,14 +40,11 @@ func (c *commonmark) renderImage(ctx converter.Context, w converter.Writer, n *h
 	src = ctx.AssembleAbsoluteURL(ctx, "img", src)
 
 	title := dom.GetAttributeOr(n, "title", "")
-	title = strings.ReplaceAll(title, "\n", " ")
+	title = newlineReplacer.Replace(title)
 
 	alt := dom.GetAttributeOr(n, "alt", "")
-	alt = strings.ReplaceAll(alt, "\n", " ")
-
-	// The alt description will be placed between two square brackets `[alt]`
-	// so make sure that those characters are escaped.
-	alt = escapeAlt(alt)
+	alt = newlineReplacer.Replace(alt)
+	alt = escapeAlt(ctx, alt)
 
 	w.WriteRune('!')
 	w.WriteRune('[')

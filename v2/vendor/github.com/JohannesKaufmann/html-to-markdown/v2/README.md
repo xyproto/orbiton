@@ -165,31 +165,161 @@ func main() {
 
 ---
 
-### Collapse & Tag Type
+### Keep, Remove or Change Tags
 
 ![](./.github/images/tag_type_renderer.png)
 
 You can specify how different HTML tags should be handled during conversion.
 
-- **Tag Types:** When _collapsing_ whitespace it is useful to know if a node is _block_ or _inline_.
-  - So if you have Web Components/Custom Elements remember to register the type using `TagType` or `RendererFor`.
-  - Additionally, you can _remove_ tags completely from the output.
-- **Pre-built Renderers:** There are several pre-built renderers available. For example:
-  - `RenderAsHTML` will render the node (including children) as HTML.
-  - `RenderAsHTMLWrapper` will render the node as HTML and render the children as markdown.
-
-> [!NOTE]  
-> By default, some tags are automatically removed (e.g. `<style>`). You can override existing configuration by using a different _priority_. For example, you could keep `<style>` tags by registering them with `PriorityEarly`.
-
 Here are the examples for the screenshot above:
 
 ```go
-conv.Register.TagType("nav", converter.TagTypeRemove, converter.PriorityStandard)
+// Remove <nav> completely
+conv.Register.TagType(
+	"nav",
+	converter.TagTypeRemove,
+	converter.PriorityStandard,
+)
 
-conv.Register.RendererFor("b", converter.TagTypeInline, base.RenderAsHTML, converter.PriorityEarly)
+// Keep <b> and everything inside it as HTML
+conv.Register.RendererFor(
+	"b",
+	converter.TagTypeInline,
+	base.RenderAsHTML,
+	converter.PriorityEarly,
+)
 
-conv.Register.RendererFor("article", converter.TagTypeBlock, base.RenderAsHTMLWrapper, converter.PriorityStandard)
+// Keep <article> as HTML, but convert its content to markdown
+conv.Register.RendererFor(
+	"article",
+	converter.TagTypeBlock,
+	base.RenderAsHTMLWrapper,
+	converter.PriorityStandard,
+)
 ```
+
+There are several [pre-built renderers](/plugin/base/renderers.go) available. For example:
+
+- `RenderAsHTML` will render the node (including children) as HTML.
+- `RenderAsHTMLWrapper` will render the node as HTML and render the children as markdown.
+- You can also write your own (see [Custom Rules](#custom-rules)).
+
+**Custom elements** are treated as _inline_ by default, just like in the browser. If yours is a block, register it:
+
+```go
+// Input:  <my-card>First</my-card> <my-card>Second</my-card>
+//
+// Before: "First Second"
+// After: "First\n\nSecond"
+conv.Register.TagType(
+	"my-card",
+	converter.TagTypeBlock,
+	converter.PriorityStandard,
+)
+```
+
+Some tags are _removed by default_ (e.g. `head`, `script`, `style`). To keep the content, register the tag type with `PriorityEarly`, so that it runs **before** the default:
+
+```go
+// Input:  <head><title>My Page</title></head><body><p>Content</p></body>
+//
+// Before: "Content"
+// After:  "My Page\n\nContent"
+conv.Register.TagType(
+	"head",
+	converter.TagTypeBlock,
+	converter.PriorityEarly, // <-- before the default (PriorityStandard)
+)
+```
+
+All other tags without a markdown equivalent (e.g. `<u>`, `<sup>`, `<mark>`) lose the tag, but keep their text. They are rendered as if they were just a `<span>` (or a `<div>` for block elements).
+
+On the [command line](#cli---using-it-on-the-command-line), use `--exclude-selector="nav"` to remove elements.
+
+### Custom Rules
+
+For your own logic, write a function and **register** it:
+
+```go
+// Input: <p>This is <mark>very <strong>important</strong></mark></p>
+//
+// Output: This is ==very **important**==
+conv.Register.RendererFor(
+	"mark",
+	converter.TagTypeInline,
+	renderHighlight, // <-- our own function
+	converter.PriorityStandard,
+)
+
+func renderHighlight(ctx converter.Context, w converter.Writer, n *html.Node) converter.RenderStatus {
+	w.WriteString("==")
+	ctx.RenderChildNodes(ctx, w, n)
+	w.WriteString("==")
+
+	return converter.RenderSuccess
+}
+```
+
+`RenderChildNodes` converts everything inside the tag, using all the other registered renderers. That's why the `<strong>` also becomes `**important**`, without any extra code.
+
+To handle only _some_ of the elements, return `RenderTryNext` for the others. Then the next renderer gets its turn:
+
+```go
+// Input:  <p><span class="highlight">important</span> and <span>normal</span></p>
+//
+// Output: ==important== and normal
+conv.Register.RendererFor(
+	"span",
+	converter.TagTypeInline,
+	renderSpan,
+	converter.PriorityStandard,
+)
+
+func renderSpan(ctx converter.Context, w converter.Writer, n *html.Node) converter.RenderStatus {
+	if dom.GetAttributeOr(n, "class", "") != "highlight" {
+		// Not a highlight, so let the next renderer handle it
+		return converter.RenderTryNext
+	}
+
+	w.WriteString("==")
+	ctx.RenderChildNodes(ctx, w, n)
+	w.WriteString("==")
+
+	return converter.RenderSuccess
+}
+```
+
+#### Going further
+
+A _renderer_ is only one of the steps you can hook into:
+
+```
+     [HTML]
+       │
+       ▼
+  PreRenderer        change the HTML nodes before rendering
+       │
+       ▼
+   Renderer          write the markdown for a node
+       │               └─ TextTransformer: change the text
+       ▼
+  PostRenderer       change the finished markdown
+       │
+       ▼
+   [Markdown]
+```
+
+- `RendererFor` from above is a small helper around `TagType` and `Renderer`.
+
+- `TextTransformer` is called for `#text` nodes, so the actual text inside of `<p>`, `<span>`, ... It receives the text and returns the changed one.
+
+- 🧑‍💻 [Example code, register](/examples/register/main.go)
+
+Everything is registered on `conv.Register`, so let the autocomplete guide you:
+
+![](./.github/images/autocomplete_register.png)
+
+Do you use the same rules in multiple projects, or could others benefit from them? Package them as a [plugin](#writing-plugins).
 
 ### Plugins
 
@@ -204,8 +334,10 @@ These are the plugins located in the [plugin folder](/plugin):
 |                       |                                                                                                    |
 | GitHubFlavored        | _planned_                                                                                          |
 | TaskListItems         | _planned_                                                                                          |
+| Footnote              | Converts footnotes (e.g. from Hugo, GitHub, Pandoc) to the `[^1]` syntax.                          |
 | Strikethrough         | Converts `<strike>`, `<s>`, and `<del>` to the `~~` syntax.                                        |
 | Table                 | Implements Tables according to the [GitHub Flavored Markdown Spec](https://github.github.com/gfm/) |
+| Lazyload              | Uses the actual url for lazy loaded images (e.g. `data-src`).                                      |
 |                       |                                                                                                    |
 | VimeoEmbed            | _planned_                                                                                          |
 | YoutubeEmbed          | _planned_                                                                                          |
@@ -216,6 +348,91 @@ These are the plugins located in the [plugin folder](/plugin):
 > [!NOTE]  
 > Not all the plugins from v1 are already ported to v2. These will soon be implemented...
 
+#### Table Plugin
+
+Markdown tables can only have _one line_ per cell. With `table.WithNewlineBehavior` you choose what happens to a table that has more than that in a cell:
+
+- `"skip"` (default): The table is given up and its content is rendered as normal Markdown.
+- `"preserve"`: Line breaks and paragraphs become `<br />`. Tables with lists, blockquotes, code blocks, headings or nested tables are still skipped.
+- `"html"` (✨ preferred ✨): Like `"preserve"`, but those blocks are written as HTML tags with Markdown inside. That way the table is kept.
+
+If your Markdown renderer allows HTML (most do), use `"html"`:
+
+```go
+conv := converter.NewConverter(
+    converter.WithPlugins(
+        base.NewBasePlugin(),
+        commonmark.NewCommonmarkPlugin(),
+        table.NewTablePlugin(
+            table.WithNewlineBehavior(table.NewlineBehaviorHTML),
+        ),
+    ),
+)
+```
+
+On the command line that is:
+
+```bash
+html2markdown --plugin-table --opt-table-newline-behavior=html
+```
+
+For example:
+
+```html
+<table>
+  <tr>
+    <th>Plan</th>
+    <th>Features</th>
+  </tr>
+  <tr>
+    <td>Free</td>
+    <td>Up to <strong>3</strong> projects.<br />Community support.</td>
+  </tr>
+  <tr>
+    <td>Pro</td>
+    <td>
+      <ul>
+        <li><strong>Unlimited</strong> projects</li>
+        <li>Email support</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+```
+
+```markdown
+| Plan | Features                                                       |
+| ---- | -------------------------------------------------------------- |
+| Free | Up to **3** projects.<br />Community support.                  |
+| Pro  | <ul><li>**Unlimited** projects</li><li>Email support</li></ul> |
+```
+
+There are more options (`WithSpanCellBehavior`, `WithCellPaddingBehavior`, `WithSkipEmptyRows`, `WithHeaderPromotion`, `WithPresentationTables`): see the [GoDoc](https://pkg.go.dev/github.com/JohannesKaufmann/html-to-markdown/v2/plugin/table), or use the `--opt-table-...` flags on the command line.
+
+#### Lazyload Plugin
+
+Many websites load their images with JavaScript. The `src` is then empty or just a placeholder, and the actual url is in an attribute like `data-src`:
+
+```html
+<img src="/blank.gif" data-src="/cat.jpg" alt="Cat" />
+```
+
+With this plugin you get `![Cat](/cat.jpg)` instead of `![Cat](/blank.gif)`. It also works if the actual image is only in a `<noscript>` after the placeholder. If a website uses its own attribute, you can add it:
+
+```go
+conv := converter.NewConverter(
+    converter.WithPlugins(
+        base.NewBasePlugin(),
+        commonmark.NewCommonmarkPlugin(),
+        lazyload.NewLazyloadPlugin(
+            lazyload.WithImageSrcAttributes("data-image-url"),
+        ),
+    ),
+)
+```
+
+---
+
 These are the plugins in other repositories:
 
 | Name                         | Description         |
@@ -224,15 +441,35 @@ These are the plugins in other repositories:
 
 #### Writing Plugins
 
-You want to write custom logic?
+You believe that your [custom rules](#custom-rules) could also benefit others? Package them into a **plugin** and publish it.
 
-1. Write your logic and **register** it.
+A plugin is a name plus the same `Register` calls:
 
-   ![](./.github/images/autocomplete_register.png)
-   - 🧑‍💻 [Example code, register](/examples/register/main.go)
+```go
+type highlightPlugin struct{}
 
-2. _Optional:_ Package your logic into a **plugin** and publish it.
-   - 🗒️ [WRITING_PLUGINS.md](/WRITING_PLUGINS.md)
+func NewHighlightPlugin() converter.Plugin {
+	return &highlightPlugin{}
+}
+
+func (p *highlightPlugin) Name() string {
+	return "highlight"
+}
+
+func (p *highlightPlugin) Init(conv *converter.Converter) error {
+	conv.Register.RendererFor(
+		"mark",
+		converter.TagTypeInline,
+		renderHighlight, // <-- the function from "Custom Rules"
+		converter.PriorityStandard,
+	)
+	return nil
+}
+```
+
+Then use it like `converter.WithPlugins(..., NewHighlightPlugin())`, next to the base and commonmark plugins.
+
+Have a look at the [plugin folder](/plugin) to see how the existing plugins do it. Then add yours to the table above.
 
 ---
 
@@ -318,7 +555,8 @@ Use `--help` to learn about the configurations, for example:
 - `--domain="https://example.com"` to convert _relative_ links to _absolute_ links.
 - `--exclude-selector=".ad"` to exclude the html elements with `class="ad"` from the conversion.
 - `--include-selector="article"` to only include the `<article>` html elements in the conversion.
-- `--plugin-strikethrough` or `--plugin-table` to enable plugins.
+- `--opt-link-style="referenced_index"` to place the urls of links at the bottom.
+- `--plugin-strikethrough`, `--plugin-table`, `--plugin-lazyload` or `--plugin-footnote` to enable plugins.
 
 _(The cli does not support every option yet. Over time more customization will be added)_
 
@@ -328,6 +566,17 @@ _(The cli does not support every option yet. Over time more customization will b
 
 ## FAQ
 
+### Why does the output look different than the website?
+
+The goal is to **mirror** what a browser would display. But only the HTML itself is considered:
+
+- **No CSS:** Styles are not applied, so elements that are hidden with CSS still show up in the output.
+- **No JavaScript:** Content that is added by scripts is missing.
+  - For lazy loaded images there is the [Lazyload Plugin](#lazyload-plugin).
+- **No external files:** Stylesheets, scripts, iframes, ... are not loaded.
+
+Want to remove something from the output? See [Keep, Remove or Change Tags](#keep-remove-or-change-tags).
+
 ### Character Encoding
 
 Regardless of which method you use (`ConvertString()`, `ConvertNode()`, etc.), the input is expected to _already_ be UTF-8 encoded. Under the hood, Go's `html.Parse()` is used to build the DOM and it requires UTF-8. It does not detect or convert other charsets.
@@ -336,21 +585,19 @@ If your HTML uses a different charset (e.g. `ISO-8859-1`, `Windows-1252`), the r
 
 This library does not handle charset detection or conversion. It is your responsibility to decode the HTML to UTF-8 before passing it in. When fetching HTML over HTTP, the `Content-Type` header tells you the charset. When reading from a file, you may need to detect it from `<meta>` tags or by inspecting the bytes. The [`golang.org/x/net/html/charset`](https://pkg.go.dev/golang.org/x/net/html/charset) package can help with these cases.
 
-### Extending with Plugins
+### Custom Rules & Plugins
 
-- Need your own logic? Write your own code and then **register** it.
-  - Don't like the **defaults** that the library uses? You can use `PriorityEarly` to run you logic _earlier_ than others.
+The output is not what you want? You can change almost everything:
 
-  - 🧑‍💻 [Example code, register](/examples/register/main.go)
-
-- If you believe that you logic could also benefit others, you can package it up into a **plugin**.
-  - 🗒️ [WRITING_PLUGINS.md](/WRITING_PLUGINS.md)
+- **Keep or remove a tag:** See [Keep, Remove or Change Tags](#keep-remove-or-change-tags).
+- **Write your own logic:** See [Custom Rules](#custom-rules).
+- **Share your logic with others:** See [Writing Plugins](#writing-plugins).
 
 ### Bugs
 
 You found a bug?
 
-[Open an issue](https://github.com/JohannesKaufmann/html-to-markdown/issues/new/choose) with the HTML snippet that does not produce the expected results. Please, please, plase _submit the HTML snippet_ that caused the problem. Otherwise it is very difficult to reproduce and fix...
+[Open an issue](https://github.com/JohannesKaufmann/html-to-markdown/issues/new/choose) with the HTML snippet that does not produce the expected results. Please, please, please _submit the HTML snippet_ that caused the problem. Otherwise it is very difficult to reproduce and fix...
 
 ### Security
 
@@ -372,9 +619,15 @@ Some characters have a special meaning in markdown (e.g. "\*" for emphasis). The
 
 🗒️ [ESCAPING.md](/ESCAPING.md)
 
+This also means that markdown inside the HTML _stays plain text_, just like in the browser:
+
+```
+<p># abc</p>    →    \# abc
+```
+
 ### Contributing
 
-You want to contribute? Thats great to hear! There are many ways to help:
+You want to contribute? That's great to hear! There are many ways to help:
 
 Helping to answer questions, triaging issues, writing documentation, writing code, ...
 

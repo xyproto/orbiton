@@ -9,22 +9,31 @@ import (
 	"github.com/JohannesKaufmann/dom"
 	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
 	"github.com/JohannesKaufmann/html-to-markdown/v2/internal/textutils"
-	"github.com/JohannesKaufmann/html-to-markdown/v2/marker"
 	"golang.org/x/net/html"
 )
 
-func getStartAt(node *html.Node) int {
+// A list marker in markdown can have at most nine digits.
+const maxListNumber = 999_999_999
+
+// getStartAt returns the number of the first item. If one of the numbers
+// would not be recognized in markdown, the list starts at 1 instead.
+func getStartAt(node *html.Node, itemCount int) int {
 	startVal := dom.GetAttributeOr(node, "start", "1")
+	if firstItem := dom.FirstChildElement(node); firstItem != nil {
+		// Like in the browser, the value of the first item overrides the start of the list
+		startVal = dom.GetAttributeOr(firstItem, "value", startVal)
+	}
+
 	startAt, err := strconv.Atoi(startVal)
-	if err != nil {
-		startAt = 1
+	if err != nil || startAt < 0 || startAt > maxListNumber-(itemCount-1) {
+		return 1
 	}
 
 	return startAt
 }
 
 func (c commonmark) getPrefixFunc(n *html.Node, sliceLength int) func(int) string {
-	startAt := getStartAt(n)
+	startAt := getStartAt(n, sliceLength)
 
 	return func(sliceIndex int) string {
 		if n.Data == "ul" {
@@ -39,29 +48,6 @@ func (c commonmark) getPrefixFunc(n *html.Node, sliceLength int) func(int) strin
 		// `%02d.` -> "01. "
 		format := `%0` + strconv.Itoa(maxLength) + `d. `
 		return fmt.Sprintf(format, currentIndex)
-	}
-}
-
-func renderMultiLineListItem(w converter.Writer, content []byte, indentCount int) {
-	lines := bytes.Split(content, []byte("\n"))
-	indent := bytes.Repeat([]byte(" "), indentCount)
-
-	indentedCodeBlockNewline := append(marker.BytesMarkerCodeBlockNewline, indent...)
-
-	for i := range lines {
-		// Add indent to code block newlines
-		line := bytes.ReplaceAll(lines[i], marker.BytesMarkerCodeBlockNewline, indentedCodeBlockNewline)
-
-		if i != 0 {
-			// The first line is already indented through the prefix,
-			// all other lines need the correct amount of spaces.
-			w.Write(indent)
-		}
-		w.Write(line)
-
-		if i < len(lines)-1 {
-			w.WriteRune('\n')
-		}
 	}
 }
 
@@ -87,7 +73,7 @@ func (c commonmark) renderListContainer(ctx converter.Context, w converter.Write
 	}
 
 	getPrefix := c.getPrefixFunc(n, len(items))
-	indentCount := utf8.RuneCountInString(getPrefix(0))
+	indent := bytes.Repeat([]byte(" "), utf8.RuneCountInString(getPrefix(0)))
 
 	w.WriteString("\n\n")
 	for i, item := range items {
@@ -99,7 +85,7 @@ func (c commonmark) renderListContainer(ctx converter.Context, w converter.Write
 
 		// An item might have different lines that each
 		// must be indented with the correct count of spaces.
-		renderMultiLineListItem(w, item, indentCount)
+		w.Write(textutils.IndentFollowingLines(item, indent))
 
 		if i < len(items)-1 {
 			w.WriteRune('\n')

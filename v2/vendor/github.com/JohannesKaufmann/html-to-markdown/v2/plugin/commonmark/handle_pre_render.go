@@ -19,6 +19,15 @@ func nameIsItalic(node *html.Node) bool {
 func nameIsBoldOrItalic(node *html.Node) bool {
 	return nameIsBold(node) || nameIsItalic(node)
 }
+
+// nameIsFormatting is true for the elements that only change how their text looks.
+func nameIsFormatting(node *html.Node) bool {
+	switch dom.NodeName(node) {
+	case "u", "s", "strike", "del", "ins", "mark", "small", "big", "font":
+		return true
+	}
+	return nameIsBoldOrItalic(node)
+}
 func nameIsBothBoldOrItalic(a, b *html.Node) bool {
 	if nameIsBold(a) && nameIsBold(b) {
 		return true
@@ -30,6 +39,23 @@ func nameIsBothBoldOrItalic(a, b *html.Node) bool {
 	return false
 }
 
+// needsMerge checks if two elements that follow each other can't stay separate,
+// since there would be too many delimiters next to each other.
+//
+// For bold next to italic that is only a problem if they are also nested:
+//   - "**bold***italic*" is recognized
+//   - "**bold *both****italic*" is NOT recognized
+//
+// The parents are all the elements that contain bold or italic.
+func needsMerge(parents map[*html.Node]bool, a, b *html.Node) bool {
+	if !nameIsBoldOrItalic(a) || !nameIsBoldOrItalic(b) {
+		return false
+	}
+
+	return nameIsBothBoldOrItalic(a, b) ||
+		parents[a] || parents[b]
+}
+
 func nameIsPre(node *html.Node) bool {
 	name := dom.NodeName(node)
 	return name == "pre"
@@ -39,8 +65,31 @@ func nameIsInlineCode(node *html.Node) bool {
 	return name == "code" || name == "var" || name == "samp" || name == "kbd" || name == "tt"
 }
 
+// nameIsInlineCodeOutsidePre is used for merging adjacent code tags.
+// Inside a pre the code tags are often used for separate lines,
+// e.g. <pre><code>a</code><code>b</code></pre>, so they should not be merged.
+func nameIsInlineCodeOutsidePre(node *html.Node) bool {
+	if !nameIsInlineCode(node) {
+		return false
+	}
+	for p := node.Parent; p != nil; p = p.Parent {
+		if nameIsPre(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func nameIsBothInlineCodeOutsidePre(a, b *html.Node) bool {
+	return nameIsInlineCodeOutsidePre(a) && nameIsInlineCodeOutsidePre(b)
+}
+
 func nameIsLink(node *html.Node) bool {
 	return dom.NodeName(node) == "a"
+}
+
+func nameIsLinkImageOrCode(node *html.Node) bool {
+	return nameIsLink(node) || dom.NodeName(node) == "img" || nameIsInlineCode(node)
 }
 
 func nameIsBothLink(a, b *html.Node) bool {
@@ -62,6 +111,9 @@ func nameIsHeading(node *html.Node) bool {
 
 func (c *commonmark) handlePreRender(ctx converter.Context, doc *html.Node) {
 	domutils.RenameFakeSpans(ctx, doc)
+	// Note: Should run before the images without a src are removed
+	domutils.UseImageSrcset(ctx, doc)
+	domutils.RemoveEmptyImages(ctx, doc)
 
 	// domutils.SplitUp(ctx, doc, nameIsBoldOrItalic, nameIsLink, atom.Span)
 
@@ -69,21 +121,30 @@ func (c *commonmark) handlePreRender(ctx converter.Context, doc *html.Node) {
 	// domutils.SplitUp(ctx, doc, nameIsLink, nameIsBlockquote, atom.Div)
 
 	// - - - Bold / Italic - - - //
+	domutils.RemoveEmptyElements(ctx, doc, nameIsFormatting)
 	domutils.RemoveRedundant(doc, nameIsBothBoldOrItalic)
-	domutils.MergeAdjacent(doc, nameIsBoldOrItalic)
+	domutils.MergeAdjacent(doc, nameIsBothBoldOrItalic)
+	parents := domutils.CollectParents(doc, nameIsBoldOrItalic)
+	domutils.MergeAdjacent(doc, func(a, b *html.Node) bool {
+		return needsMerge(parents, a, b)
+	})
+	// Merging bold into italic can cause italic inside of italic
+	domutils.RemoveRedundant(doc, nameIsBothBoldOrItalic)
 
-	// domutils.MovePunctuation(ctx, doc, nameIsBoldOrItalic)
+	domutils.MovePunctuation(ctx, doc, nameIsBoldOrItalic)
 
 	// - - - Code - - - //
+	domutils.RemoveLineNumberTables(ctx, doc)
 	domutils.RemoveEmptyCode(ctx, doc)
 	domutils.SwapTags(ctx, doc, nameIsInlineCode, nameIsPre)
-	domutils.MergeAdjacent(doc, nameIsInlineCode)
-
-	domutils.AddSpace(ctx, doc, nameIsBoldOrItalic, nameIsInlineCode)
+	domutils.MergeAdjacent(doc, nameIsBothInlineCodeOutsidePre)
 
 	// - - - Link - - - //
 	domutils.RemoveRedundant(doc, nameIsBothLink)
 	domutils.SwapTags(ctx, doc, nameIsBoldOrItalic, nameIsLink)
+
+	// Note: Should run after the bold & link tags are swapped
+	domutils.AddSpace(ctx, doc, nameIsBoldOrItalic, nameIsLinkImageOrCode)
 
 	// - - - Heading - - - //
 	domutils.SwapTags(ctx, doc, nameIsLink, nameIsHeading)

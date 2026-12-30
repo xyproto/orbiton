@@ -2,13 +2,13 @@ package base
 
 import (
 	"bytes"
-	"strings"
 
 	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
 
 	"github.com/JohannesKaufmann/dom"
 	"github.com/JohannesKaufmann/html-to-markdown/v2/collapse"
 	"github.com/JohannesKaufmann/html-to-markdown/v2/internal/domutils"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/internal/escape"
 	"github.com/JohannesKaufmann/html-to-markdown/v2/internal/textutils"
 
 	"golang.org/x/net/html"
@@ -58,23 +58,13 @@ func (b *base) Init(conv *converter.Converter) error {
 }
 
 func (b *base) preRenderRemove(ctx converter.Context, doc *html.Node) {
-	var finder func(node *html.Node)
-	finder = func(node *html.Node) {
-		name := dom.NodeName(node)
-
-		if tagType, _ := ctx.GetTagType(name); tagType == converter.TagTypeRemove {
-			dom.RemoveNode(node)
-			return
-		}
-
-		for child := node.FirstChild; child != nil; child = child.NextSibling {
-			// Because we are sometimes removing a node, this causes problems
-			// with the for loop. Using `defer` is a cool trick!
-			// https://gist.github.com/loopthrough/17da0f416054401fec355d338727c46e
-			defer finder(child)
-		}
+	nodes := dom.FindAllNodes(doc, func(node *html.Node) bool {
+		tagType, _ := ctx.GetTagType(dom.NodeName(node))
+		return tagType == converter.TagTypeRemove
+	})
+	for _, node := range nodes {
+		dom.RemoveNode(node)
 	}
-	finder(doc)
 
 	// - - - - - - - //
 
@@ -98,23 +88,8 @@ func (b *base) preRenderCollapse(ctx converter.Context, doc *html.Node) {
 	})
 }
 
-var characterEntityReplacer = strings.NewReplacer(
-	// We are not using `html.EscapeString` because we
-	// care about fewer characters
-	"<", "&lt;",
-	">", "&gt;",
-
-	// Note: We are not escaping "&" as "&amp;" anymore.
-	// In most cases the "&" is completely fine.
-	// https://github.com/JohannesKaufmann/html-to-markdown/issues/178
-)
-
 func (b *base) handleTextTransform(ctx converter.Context, content string) string {
-
-	// TODO: similar to UnEscapers also only escape if nessesary.
-	//       "<" only if not followed by space
-	//       "&" only if character entity
-	content = characterEntityReplacer.Replace(content)
+	content = escape.EscapeHTML(content)
 
 	// TODO: reduce conversion between types
 	content = string(ctx.EscapeContent([]byte(content)))

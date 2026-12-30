@@ -3,12 +3,12 @@ module github.com/xyproto/orbiton/v2
 go 1.26.0
 
 require (
-	github.com/JohannesKaufmann/html-to-markdown/v2 v2.5.3
+	github.com/JohannesKaufmann/html-to-markdown/v2 v2.6.0
 	github.com/creack/pty v1.1.24
 	github.com/cyrus-and/gdb v0.0.0-20260120112000-c4757ad21baa
 	github.com/felixge/fgtrace v0.2.0
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/gomarkdown/markdown v0.0.0-20261226210230-f7f645aedc71
+	github.com/gomarkdown/markdown v0.0.0-20261230140139-9b282e0b41cf
 	github.com/jung-kurt/gofpdf v1.16.2
 	github.com/klauspost/asmfmt v1.3.2
 	github.com/mattn/go-runewidth v0.0.34
@@ -46,6 +46,7 @@ require github.com/xyproto/slay v1.3.22
 
 require (
 	github.com/peterhellberg/gfx v0.0.0-20260907063546-85ca1d9df3fe // indirect
+	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/yuin/gopher-lua v1.1.2 // indirect
 )
 

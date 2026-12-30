@@ -504,6 +504,12 @@ gatherlines:
 			*flags |= ast.ListItemEndOfList
 			break gatherlines
 
+		// a horizontal rule that is not indented to the content of the item
+		// ends the list, as it ends a paragraph
+		case *flags&ast.ListTypeTerm == 0 && indent < contentIndent && isHRule(chunk):
+			*flags |= ast.ListItemEndOfList
+			break gatherlines
+
 			// is this a nested prefix heading?
 		case p.isPrefixHeading(chunk), p.isPrefixSpecialHeading(chunk):
 			// if the heading is not indented, it is not nested in the list
@@ -524,6 +530,13 @@ gatherlines:
 		case quotePrefix(chunk) > 0 && indent < 4:
 			*flags |= ast.ListItemEndOfList
 			break gatherlines
+
+		// a block quote right after the text of the item. In a nested list, it
+		// is parsed with the items of that list.
+		case quotePrefix(chunk) > 0 && blankLines == 0:
+			if sublist == 0 {
+				parseBlocks = true
+			}
 
 		// a line after an empty line is part of this item if it is
 		// indented to its content. In a definition list only a fence is.
@@ -593,4 +606,45 @@ gatherlines:
 		p.Block(rawBytes[sublist:])
 	}
 	return line
+}
+
+// taskParagraph returns the paragraph of item that a checkbox can start: the
+// first block that isn't a reference definition, or nil if there is none.
+func (p *Parser) taskParagraph(item *ast.ListItem) ast.Node {
+	extensions := p.extensions
+	if p.Opts.Flags&CommonMark != 0 {
+		extensions = p.commonMarkExtensions
+	}
+	if extensions&TaskLists == 0 || item.RefLink != nil || item.ListFlags&(ast.ListTypeDefinition|ast.ListTypeTerm) != 0 {
+		return nil
+	}
+	for _, child := range item.Children {
+		switch child.(type) {
+		case *ast.ReferenceDefinition:
+		case *ast.Paragraph:
+			return child
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// checkbox returns the length of the checkbox at the start of data with the
+// spaces after it, or 0. As on GitHub, text must follow it on the same line,
+// and [x] is a link if there is a reference with that name.
+func (p *Parser) checkbox(data []byte) int {
+	if len(data) < 4 || data[0] != '[' || data[2] != ']' || !byteIn(data[1], " xX") {
+		return 0
+	}
+	i := textutil.SkipWhile(data, 3, func(c byte) bool { return c == ' ' || c == '\t' })
+	if i == 3 || i == len(data) || data[i] == '\n' {
+		return 0
+	}
+	if data[1] != ' ' {
+		if _, isLink := p.getRef(string(data[1:2])); isLink {
+			return 0
+		}
+	}
+	return i
 }

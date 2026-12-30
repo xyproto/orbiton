@@ -55,7 +55,7 @@ func isFenceLine(data []byte, syntax *string, oldmarker string) (end int, marker
 		}
 	}
 
-	i = textutil.SkipChar(data, i, ' ')
+	i = skipHSpace(data, i)
 	if i >= len(data) {
 		return i, marker
 	}
@@ -106,6 +106,14 @@ func syntaxRange(data []byte, iout *int) (int, int) {
 		}
 
 		i++
+
+		// With text after the {} block, as in ```{code-cell} python, the info
+		// string is the whole line, like in CommonMark.
+		if end := skipUntilChar(data, i, '\n'); skipHSpace(data, i) < end {
+			syntaxStart = *iout
+			syn = end - syntaxStart
+			i = end
+		}
 	} else {
 		i = skipUntilChar(data, i, '\n')
 		syn = i - syntaxStart
