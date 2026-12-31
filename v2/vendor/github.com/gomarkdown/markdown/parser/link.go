@@ -131,11 +131,12 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 		}
 	}
 
-	// `[text] (url)` is a link, but in `[text] (an aside)` the parentheses are
-	// text, and so they are after the text of a reference
+	// `[text] (url)` is a link, but in `[text] (an aside)` and in
+	// `[text] ([aside](url))` the parentheses are text, and so they are after
+	// the text of a reference
 	if i > txtE+1 && textutil.ByteAt(data, i, '(') && (t == linkNormal || t == linkImg) {
 		end, l, ti, ok := parseInlineLink(p, data, i)
-		if ok && !bytes.ContainsAny(l, " \t\n\r\f\v") && !p.isReference(data, txtE, nested) {
+		if ok && !bytes.HasPrefix(l, []byte("[")) && !bytes.ContainsAny(l, " \t\n\r\f\v") && !p.isReference(data, txtE, nested) {
 			i, link, title, inlineDone = end, l, ti, true
 		}
 	}
@@ -209,15 +210,9 @@ func link(p *Parser, data []byte, offset int) (int, ast.Node) {
 			// create a new reference
 			noteID = len(p.notes) + 1
 
-			var fragment []byte
-			if len(id) > 0 {
-				length := len(id)
-				if length > 16 {
-					length = 16
-				}
-				fragment = make([]byte, length)
-				copy(fragment, textutil.Slugify(id))
-			} else {
+			fragment := textutil.Slugify(id)
+			fragment = bytes.TrimRight(fragment[:min(len(fragment), 16)], "-")
+			if len(fragment) == 0 {
 				// "footnote-" plus a decimal id fits; AppendInt grows if it does not.
 				fragment = make([]byte, len("footnote-"), len("footnote-")+8)
 				copy(fragment, "footnote-")

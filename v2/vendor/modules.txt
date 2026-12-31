@@ -22,7 +22,7 @@ github.com/JohannesKaufmann/html-to-markdown/v2/plugin/commonmark
 # github.com/clipperhouse/uax29/v2 v2.7.0
 ## explicit; go 1.18
 github.com/clipperhouse/uax29/v2/graphemes
-# github.com/creack/pty v1.1.24
+# github.com/creack/pty v1.1.25
 ## explicit; go 1.18
 github.com/creack/pty
 # github.com/cyrus-and/gdb v0.0.0-20260120112000-c4757ad21baa
@@ -42,7 +42,7 @@ github.com/felixge/fgtrace/internal
 ## explicit; go 1.23
 github.com/fsnotify/fsnotify
 github.com/fsnotify/fsnotify/internal
-# github.com/gomarkdown/markdown v0.0.0-20261231052348-c24b2bd5ccf9
+# github.com/gomarkdown/markdown v0.0.0-20261231205212-d84b1aec08fd
 ## explicit; go 1.22
 github.com/gomarkdown/markdown
 github.com/gomarkdown/markdown/ast
@@ -138,7 +138,7 @@ github.com/xyproto/kotlinsig
 # github.com/xyproto/lookslikegoasm v1.0.2
 ## explicit; go 1.23.2
 github.com/xyproto/lookslikegoasm
-# github.com/xyproto/megafile v1.7.16
+# github.com/xyproto/megafile v1.7.17
 ## explicit; go 1.26.0
 github.com/xyproto/megafile
 # github.com/xyproto/mode v0.12.22

@@ -4,11 +4,11 @@ go 1.26.0
 
 require (
 	github.com/JohannesKaufmann/html-to-markdown/v2 v2.6.0
-	github.com/creack/pty v1.1.24
+	github.com/creack/pty v1.1.25
 	github.com/cyrus-and/gdb v0.0.0-20260120112000-c4757ad21baa
 	github.com/felixge/fgtrace v0.2.0
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/gomarkdown/markdown v0.0.0-20261231052348-c24b2bd5ccf9
+	github.com/gomarkdown/markdown v0.0.0-20261231205212-d84b1aec08fd
 	github.com/jung-kurt/gofpdf v1.16.2
 	github.com/klauspost/asmfmt v1.3.2
 	github.com/mattn/go-runewidth v0.0.34
@@ -28,7 +28,7 @@ require (
 	github.com/xyproto/javasig v1.0.3
 	github.com/xyproto/kotlinsig v0.0.1
 	github.com/xyproto/lookslikegoasm v1.0.2
-	github.com/xyproto/megafile v1.7.16
+	github.com/xyproto/megafile v1.7.17
 	github.com/xyproto/mode v0.12.22
 	github.com/xyproto/oksvg v1.0.1
 	github.com/xyproto/syntax v1.14.16

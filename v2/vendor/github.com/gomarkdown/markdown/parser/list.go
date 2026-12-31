@@ -23,6 +23,16 @@ func uliPrefix(data []byte) int {
 	return i + 2
 }
 
+// bareBulletPrefix returns the length of the prefix of an unordered list item
+// with nothing after its marker, not even a space, or 0 if data isn't one.
+func bareBulletPrefix(data []byte) int {
+	i := textutil.SkipCharN(data, 0, ' ', 3)
+	if i >= len(data) || !byteIn(data[i], "*+-") || i+1 < len(data) && data[i+1] != '\n' {
+		return 0
+	}
+	return i + 1
+}
+
 // returns ordered list item prefix
 func oliPrefix(data []byte) int {
 	// start with up to 3 spaces
@@ -91,9 +101,40 @@ func (p *Parser) list(data []byte, flags ast.ListType, start int, delim byte) in
 		flags &= ^ast.ListItemBeginningOfList
 	}
 
+	if !list.Tight && p.extensions&FencedCode != 0 {
+		p.splitItemFences(list)
+	}
+
 	above := block.GetParent()
 	p.tip = above
 	return i
+}
+
+// splitItemFences moves the ``` fences of the items before the one that made
+// list loose out of their paragraphs. Those items were read while the list was
+// still tight, so inline parsing would put the code inside of the paragraph,
+// which is only right without <p> tags.
+func (p *Parser) splitItemFences(list *ast.List) {
+	for _, child := range list.Children {
+		item := child.(*ast.ListItem)
+		if item.ListFlags&ast.ListItemContainsBlock != 0 {
+			return
+		}
+		if item.ListFlags&ast.ListTypeTerm != 0 || len(item.Children) == 0 {
+			continue
+		}
+		para, ok := item.Children[0].(*ast.Paragraph)
+		if !ok || !bytes.Contains(para.Content, []byte("```")) {
+			continue
+		}
+		rest := item.Children[1:]
+		item.Children = nil
+		p.tip = item
+		p.Block(append(bytes.Clone(para.Content), '\n'))
+		if len(rest) > 0 {
+			item.SetChildren(append(item.Children, rest...))
+		}
+	}
 }
 
 // Returns true if the list item is not the same type as its parent list
@@ -270,6 +311,7 @@ func trackListFence(fullLine, chunk []byte, indent, fenceCol int, marker *string
 // Assumes initial prefix is already removed if this is a sublist.
 func (p *Parser) listItem(data []byte, flags *ast.ListType) int {
 	isDefinitionList := *flags&ast.ListTypeDefinition != 0
+	isBulletList := *flags&(ast.ListTypeDefinition|ast.ListTypeOrdered) == 0
 	itemIndent, _ := listIndent(data, 3)
 
 	var (
@@ -290,6 +332,12 @@ func (p *Parser) listItem(data []byte, flags *ast.ListType) int {
 		// reset definition term flag
 		if i > 0 {
 			*flags &= ^ast.ListTypeTerm
+		}
+	}
+	// in an open list, a marker alone on its line is an item too
+	if i == 0 && isBulletList {
+		if i = bareBulletPrefix(data); i > 0 {
+			bulletChar = data[i-1]
 		}
 	}
 	if i == 0 {
@@ -376,6 +424,13 @@ func (p *Parser) listItem(data []byte, flags *ast.ListType) int {
 		blockIndent = 4
 	}
 
+	// the fewest columns that the items of a nested list lost, and the first
+	// column of their markers. It is -1 without a nested list.
+	nestedIndent, nestedCol := -1, -1
+	if nested {
+		nestedIndent, nestedCol = lineCol, lineCol
+	}
+
 	// put the first line into the working buffer
 	raw.Write(data[line:i])
 	line = i
@@ -399,6 +454,13 @@ gatherlines:
 		indent, indentIndex := listIndent(data[line:i], 4)
 
 		chunk := data[line+indentIndex : i]
+
+		// The indentation decides which item of a nested list the line belongs
+		// to, so it must not lose more columns than that list. With 4 columns
+		// left it belongs to the nested item in any case.
+		extraIndent := textutil.SkipChar(chunk, 0, ' ')
+		keepIndent := nestedIndent >= 0 && nestedIndent < indent && nestedCol < indent+extraIndent &&
+			extraIndent < 4 && chunk[0] != '\t'
 
 		opensFence := false
 		if trackFences {
@@ -425,7 +487,10 @@ gatherlines:
 				continue
 			}
 			fenceIndent, fenceNest = indent, 0
-			fencePad = textutil.SkipChar(chunk, 0, ' ')
+			if keepIndent {
+				fenceIndent, fenceNest = nestedIndent, indent-nestedIndent
+			}
+			fencePad = extraIndent
 			opensFence = fenceMarker != ""
 			if opensFence && sublist == 0 && fenceMarker[0] == '~' {
 				parseBlocks = true
@@ -435,6 +500,13 @@ gatherlines:
 		definitionItem := p.extensions&DefinitionLists != 0 && dliPrefix(chunk) > 0
 		// evaluate how this line fits in
 		switch {
+		// is this the next item, with nothing after its marker?
+		case isBulletList && indent <= itemIndent && bareBulletPrefix(chunk) > 0:
+			if blankLines > 0 {
+				*flags |= ast.ListItemContainsBlock
+			}
+			break gatherlines
+
 		// is this a nested list item?
 		case isListItemLine(chunk) || definitionItem || (nested && isNestedListLine(data[line:i], chunk, lineCol, nestCols)):
 
@@ -473,6 +545,16 @@ gatherlines:
 
 			if blankLines > 0 {
 				*flags |= ast.ListItemContainsBlock
+			}
+
+			keepIndent = false
+			if !definitionItem {
+				markerCol := chunkIndent + textutil.SkipChar(chunk, 0, ' ')
+				if nestedIndent < 0 {
+					nestedIndent, nestedCol = chunkIndent, markerCol
+				}
+				nestedIndent = min(nestedIndent, chunkIndent)
+				nestedCol = min(nestedCol, markerCol)
 			}
 
 			// A nested item can start with a fence or a block quote. Its lines
@@ -532,6 +614,7 @@ gatherlines:
 			var pad int
 			pad, chunk = stripColumns(data[line:i], quoteIndent)
 			raw.WriteString(strings.Repeat(" ", pad))
+			keepIndent = false
 
 		// a block quote after an empty line is part of this item if it is
 		// indented to its content. So are the next lines of the quote.
@@ -539,6 +622,9 @@ gatherlines:
 			*flags |= ast.ListItemContainsBlock
 			quoteActive = true
 			quoteIndent, quoteNest, quoteMinIndent = indent, 0, blockIndent
+			if keepIndent {
+				quoteIndent, quoteNest = nestedIndent, indent-nestedIndent
+			}
 
 		case quotePrefix(chunk) > 0 && indent < 4:
 			*flags |= ast.ListItemEndOfList
@@ -587,6 +673,9 @@ gatherlines:
 		writeBlankLines(&raw, &blankLines)
 
 		// add the line into the working buffer without prefix
+		if keepIndent {
+			raw.WriteString(strings.Repeat(" ", indent-nestedIndent))
+		}
 		raw.Write(chunk)
 
 		line = i

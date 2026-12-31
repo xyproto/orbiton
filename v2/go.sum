@@ -12,8 +12,8 @@ github.com/boombuler/barcode v1.0.0/go.mod h1:paBWMcWSl3LHKBqUq+rly7CNSldXjb2rDl
 github.com/clipperhouse/uax29/v2 v2.7.0 h1:+gs4oBZ2gPfVrKPthwbMzWZDaAFPGYK72F0NJv2v7Vk=
 github.com/clipperhouse/uax29/v2 v2.7.0/go.mod h1:EFJ2TJMRUaplDxHKj1qAEhCtQPW2tJSwu5BF98AuoVM=
 github.com/creack/pty v1.1.7/go.mod h1:lj5s0c3V2DBrqTV7llrYr5NG6My20zk30Fl46Y7DoTY=
-github.com/creack/pty v1.1.24 h1:bJrF4RRfyJnbTJqzRLHzcGaZK1NeM5kTC9jGgovnR1s=
-github.com/creack/pty v1.1.24/go.mod h1:08sCNb52WyoAwi2QDyzUCTgcvVFhUzewun7wtTfvcwE=
+github.com/creack/pty v1.1.25 h1:CYUNp4Mcd7W4CVCy+zlsCp/bN3L0VVm0VbYDt/FqJK0=
+github.com/creack/pty v1.1.25/go.mod h1:08sCNb52WyoAwi2QDyzUCTgcvVFhUzewun7wtTfvcwE=
 github.com/cyrus-and/gdb v0.0.0-20260120112000-c4757ad21baa h1:yIDFuNkKV82G0m/pVbDmpIoZCxPcEpqTtOoxKGco0nk=
 github.com/cyrus-and/gdb v0.0.0-20260120112000-c4757ad21baa/go.mod h1:22k58xzfLfGi/n7fkt/c8uGafmNb3wXPxdL2g/j0SpE=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
@@ -31,8 +31,8 @@ github.com/fsnotify/fsnotify v1.10.1 h1:b0/UzAf9yR5rhf3RPm9gf3ehBPpf0oZKIjtpKrx5
 github.com/fsnotify/fsnotify v1.10.1/go.mod h1:TLheqan6HD6GBK6PrDWyDPBaEV8LspOxvPSjC+bVfgo=
 github.com/go-quicktest/qt v1.102.0 h1:HSQxCeh5YZH3EL3W39ixjtyaEhcWSXQHtHnMBzSs474=
 github.com/go-quicktest/qt v1.102.0/go.mod h1:p4lGIVX+8Wa6ZPNDvqcxq36XpUDLh42FLetFU7odllI=
-github.com/gomarkdown/markdown v0.0.0-20261231052348-c24b2bd5ccf9 h1:yrh2sXM/fqiuaKLk9rdunofrdQyCidUTXIzQ7kAH3Hs=
-github.com/gomarkdown/markdown v0.0.0-20261231052348-c24b2bd5ccf9/go.mod h1:y1k49yXXXS2Kifibe9TEOef1b8dMvgpCrSMq4iKd7D8=
+github.com/gomarkdown/markdown v0.0.0-20261231205212-d84b1aec08fd h1:2ibCUoDojsqGuCi9QtUw2vSLoBHusHeM8MoxUuV8CN8=
+github.com/gomarkdown/markdown v0.0.0-20261231205212-d84b1aec08fd/go.mod h1:y1k49yXXXS2Kifibe9TEOef1b8dMvgpCrSMq4iKd7D8=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
 github.com/jsummers/gobmp v0.0.0-20230614200233-a9de23ed2e25 h1:YLvr1eE6cdCqjOe972w/cYF+FjW34v27+9Vo5106B4M=
@@ -115,8 +115,8 @@ github.com/xyproto/kotlinsig v0.0.1 h1:WsRn1dyJ7EwQk5MngOujIcSZazjG+yAIiZzWIJC0F
 github.com/xyproto/kotlinsig v0.0.1/go.mod h1:tq9ILkFh43rUuDiscyTZoBs6zSDxPa+hKKM5c6Bdnio=
 github.com/xyproto/lookslikegoasm v1.0.2 h1:IS258Bs+N3dzfYQCFzYMobgK5Kee86BJkkxCQKluoAI=
 github.com/xyproto/lookslikegoasm v1.0.2/go.mod h1:4ck0t+iH2rEAmjwnRhMZl72lCeCxK4iylxdcZ3K3FbY=
-github.com/xyproto/megafile v1.7.16 h1:G4u2gxPxkROraArjMwh8Q6BE1E4LhDhLk8x5lYvbn5o=
-github.com/xyproto/megafile v1.7.16/go.mod h1:hzmQZ/bAEoNaRdGe3aWkicukYsVKL6XqnqAwTI9rCdc=
+github.com/xyproto/megafile v1.7.17 h1:yxrs+RoqoTL6tv/na4ghPT3+lt9VgJSUin895zmtENQ=
+github.com/xyproto/megafile v1.7.17/go.mod h1:pzWWa9//FgnFBJc7IH9MfG3BvwDk6Jd22sO4g+Va64c=
 github.com/xyproto/mode v0.12.22 h1:lzvmTvkKelTb4lYbE39l8TqaWFgnK/+8+FRVCtWXDW8=
 github.com/xyproto/mode v0.12.22/go.mod h1:3F6n8rg7/JM4h6wGy6RTj0eeL+4gZHs04dV9XarHYlw=
 github.com/xyproto/oksvg v1.0.1 h1:73aS/Preun72DfKyudJYIWb1wPiJRkpYHASwOBbDQBo=

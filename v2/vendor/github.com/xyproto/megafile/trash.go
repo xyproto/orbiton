@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/xyproto/env/v2"
 	"github.com/xyproto/files"
@@ -21,20 +24,70 @@ type trashEntry struct {
 	hash     string
 }
 
-func uniqueTrashPath(trashDir, base string) (string, error) {
-	target := filepath.Join(trashDir, base)
-	if _, err := os.Stat(target); os.IsNotExist(err) {
-		return target, nil
+func hasTrashInfo() bool {
+	switch runtime.GOOS {
+	case "darwin", "plan9", "windows":
+		return false
 	}
+	return true
+}
+
+func trashInfoPath(trashed string) string {
+	filesDir := filepath.Dir(trashed)
+	if !hasTrashInfo() || filepath.Base(filesDir) != "files" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(filesDir), "info", filepath.Base(trashed)+".trashinfo")
+}
+
+func writeTrashInfo(infoPath, original string) error {
+	file, err := os.OpenFile(infoPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	location := url.URL{Path: original}
+	_, err = fmt.Fprintf(file, "[Trash Info]\nPath=%s\nDeletionDate=%s\n", location.EscapedPath(), time.Now().Format("2006-01-02T15:04:05"))
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(infoPath)
+	}
+	return err
+}
+
+func reserveTrashPath(trashDir, original string) (string, error) {
+	base := filepath.Base(original)
 	ext := filepath.Ext(base)
 	name := strings.TrimSuffix(base, ext)
-	for i := 2; i < 1000; i++ {
-		candidate := filepath.Join(trashDir, fmt.Sprintf("%s%d%s", name, i, ext))
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			return candidate, nil
+	for i := 1; i < 1000; i++ {
+		target := filepath.Join(trashDir, base)
+		if i > 1 {
+			target = filepath.Join(trashDir, fmt.Sprintf("%s%d%s", name, i, ext))
 		}
+		if _, err := os.Lstat(target); err == nil {
+			continue
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		infoPath := trashInfoPath(target)
+		if infoPath == "" {
+			return target, nil
+		}
+		if err := writeTrashInfo(infoPath, original); os.IsExist(err) {
+			continue
+		} else if err != nil {
+			return "", err
+		}
+		return target, nil
 	}
 	return "", errors.New("could not find a free name in trash")
+}
+
+func removeTrashInfo(trashed string) {
+	if infoPath := trashInfoPath(trashed); infoPath != "" {
+		os.Remove(infoPath)
+	}
 }
 
 func hashFile(path string) (string, error) {
@@ -61,19 +114,32 @@ func (s *State) moveToTrash(path string) (string, string, error) {
 	if trashDir == "" {
 		return "", "", errors.New("trash path unavailable")
 	}
-	if err := os.MkdirAll(trashDir, 0o755); err != nil {
+	path, err := filepath.Abs(path)
+	if err != nil {
 		return "", "", err
 	}
-	target, err := uniqueTrashPath(trashDir, filepath.Base(path))
+	if hasTrashInfo() {
+		if err := os.MkdirAll(filepath.Join(trashDir, "info"), 0o700); err != nil {
+			return "", "", err
+		}
+		trashDir = filepath.Join(trashDir, "files")
+	}
+	if err := os.MkdirAll(trashDir, 0o700); err != nil {
+		return "", "", err
+	}
+	target, err := reserveTrashPath(trashDir, path)
 	if err != nil {
 		return "", "", err
 	}
 	if err := os.Rename(path, target); err != nil {
 		if !errors.Is(err, syscall.EXDEV) {
+			removeTrashInfo(target)
 			return "", "", err
 		}
 		// Cross-device: copy then remove
 		if err := copyFileOrDir(path, target); err != nil {
+			os.RemoveAll(target)
+			removeTrashInfo(target)
 			return "", "", err
 		}
 		if err := os.RemoveAll(path); err != nil {
@@ -117,8 +183,11 @@ func (s *State) restoreTrashEntry(entry trashEntry) error {
 		if err := copyFileOrDir(entry.trash, entry.original); err != nil {
 			return err
 		}
-		return os.RemoveAll(entry.trash)
+		if err := os.RemoveAll(entry.trash); err != nil {
+			return err
+		}
 	}
+	removeTrashInfo(entry.trash)
 	return nil
 }
 
