@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"unsafe"
 )
@@ -11,7 +12,8 @@ type Undo struct {
 	mut                  *sync.RWMutex
 	redoBuffer           *Undo // if set, cleared when a new snapshot is taken (i.e. a new edit is made)
 	editorCopies         []Editor
-	editorLineCopies     []map[int][]rune
+	lineChanges          []lineChange
+	newestLines          [][]rune
 	editorPositionCopies []Position
 	index                int
 	count                int
@@ -19,6 +21,60 @@ type Undo struct {
 	maxMemoryUse         uint64 // can be <= 0 to not check for memory use
 	ignoreSnapshots      bool   // used when playing back macros
 	ignoreRedoClear      bool   // used when snapshotting as part of a redo operation
+}
+
+type lineChange struct {
+	before, after int
+	lines         [][]rune
+}
+
+func sameLine(a, b []rune) bool {
+	return (a == nil) == (b == nil) && slices.Equal(a, b)
+}
+
+func copyLine(line []rune) []rune {
+	if line == nil {
+		return nil
+	}
+	return append(make([]rune, 0, len(line)), line...)
+}
+
+func snapshotLines(newest [][]rune, lines map[int][]rune) ([][]rune, lineChange) {
+	n := 0
+	for y := range lines {
+		n = max(n, y+1)
+	}
+	line := func(y int) []rune {
+		runes, ok := lines[y]
+		if ok && runes == nil {
+			return []rune{}
+		}
+		return runes
+	}
+	shortest := min(n, len(newest))
+	before := 0
+	for before < shortest && sameLine(newest[before], line(before)) {
+		before++
+	}
+	after := 0
+	for after < shortest-before && sameLine(newest[len(newest)-1-after], line(n-1-after)) {
+		after++
+	}
+	current := make([][]rune, n)
+	copy(current, newest[:before])
+	copy(current[n-after:], newest[len(newest)-after:])
+	for y := before; y < n-after; y++ {
+		if y < len(newest) && sameLine(newest[y], line(y)) {
+			current[y] = newest[y]
+		} else {
+			current[y] = copyLine(line(y))
+		}
+	}
+	return current, lineChange{before, after, slices.Clone(newest[before : len(newest)-after])}
+}
+
+func (c lineChange) undo(newer [][]rune) [][]rune {
+	return slices.Concat(newer[:c.before], c.lines, newer[len(newer)-c.after:])
 }
 
 const (
@@ -51,7 +107,7 @@ func NewUndo(maxSize int, maxMemoryUse uint64) *Undo {
 	return &Undo{
 		mut:                  &sync.RWMutex{},
 		editorCopies:         make([]Editor, initialSize),
-		editorLineCopies:     make([]map[int][]rune, initialSize),
+		lineChanges:          make([]lineChange, initialSize),
 		editorPositionCopies: make([]Position, initialSize),
 		index:                0,
 		count:                0,
@@ -83,21 +139,23 @@ func (u *Undo) Reset() {
 	defer u.mut.Unlock()
 	u.index = 0
 	u.count = 0
+	u.newestLines = nil
+	clear(u.lineChanges)
 }
 
-func lineMapMemoryFootprint(m map[int][]rune) uint64 {
-	var sum uint64
-	for _, v := range m {
-		sum += uint64(cap(v))
+func lineMemoryFootprint(lines [][]rune) uint64 {
+	sum := uint64(cap(lines)) * uint64(unsafe.Sizeof([]rune{}))
+	for _, line := range lines {
+		sum += uint64(cap(line)) * uint64(unsafe.Sizeof(rune(0)))
 	}
 	return sum
 }
 
 // MemoryFootprint returns how much memory one Undo struct is using
 func (u *Undo) MemoryFootprint() uint64 {
-	var sum uint64
-	for i := 0; i < len(u.editorLineCopies); i++ {
-		sum += lineMapMemoryFootprint(u.editorLineCopies[i])
+	sum := lineMemoryFootprint(u.newestLines)
+	for _, change := range u.lineChanges {
+		sum += lineMemoryFootprint(change.lines)
 	}
 	sum += uint64(unsafe.Sizeof(u.index))
 	sum += uint64(unsafe.Sizeof(u.count))
@@ -108,7 +166,7 @@ func (u *Undo) MemoryFootprint() uint64 {
 	sum += uint64(unsafe.Sizeof(u.maxMemoryUse))
 	// Add the actual capacity of the slices
 	sum += uint64(cap(u.editorCopies)) * uint64(unsafe.Sizeof(Editor{}))
-	sum += uint64(cap(u.editorLineCopies)) * uint64(unsafe.Sizeof(map[int][]rune{}))
+	sum += uint64(cap(u.lineChanges)) * uint64(unsafe.Sizeof(lineChange{}))
 	sum += uint64(cap(u.editorPositionCopies)) * uint64(unsafe.Sizeof(Position{}))
 	return sum
 }
@@ -125,7 +183,7 @@ func (u *Undo) grow() {
 
 	// Create new slices with larger capacity
 	newEditorCopies := make([]Editor, newSize)
-	newEditorLineCopies := make([]map[int][]rune, newSize)
+	newLineChanges := make([]lineChange, newSize)
 	newEditorPositionCopies := make([]Position, newSize)
 
 	// Copy existing data to new slices
@@ -143,7 +201,7 @@ func (u *Undo) grow() {
 		for i := 0; i < u.count; i++ {
 			srcIndex := (oldestIndex + i) % currentSize
 			newEditorCopies[copied] = *(u.editorCopies[srcIndex].Copy(withLines))
-			newEditorLineCopies[copied] = u.editorLineCopies[srcIndex]
+			newLineChanges[copied] = u.lineChanges[srcIndex]
 			newEditorPositionCopies[copied] = u.editorPositionCopies[srcIndex]
 			copied++
 		}
@@ -154,7 +212,7 @@ func (u *Undo) grow() {
 
 	// Replace the slices
 	u.editorCopies = newEditorCopies
-	u.editorLineCopies = newEditorLineCopies
+	u.lineChanges = newLineChanges
 	u.editorPositionCopies = newEditorPositionCopies
 }
 
@@ -180,7 +238,12 @@ func (u *Undo) Snapshot(e *Editor) {
 	const withLines = false
 
 	u.editorCopies[u.index] = *(e.Copy(withLines))
-	u.editorLineCopies[u.index] = e.CopyLines()
+	lines, change := snapshotLines(u.newestLines, e.lines)
+	if u.count > 0 {
+		u.lineChanges[(u.index+len(u.lineChanges)-1)%len(u.lineChanges)] = change
+	}
+	u.newestLines = lines
+	u.lineChanges[u.index] = lineChange{}
 	u.editorPositionCopies[u.index] = e.pos
 
 	// Go forward 1 step in the circular buffer
@@ -210,7 +273,7 @@ func (u *Undo) shrinkForMemory() {
 	keepCount := min(u.count, newSize)
 
 	newEditorCopies := make([]Editor, newSize)
-	newEditorLineCopies := make([]map[int][]rune, newSize)
+	newLineChanges := make([]lineChange, newSize)
 	newEditorPositionCopies := make([]Position, newSize)
 
 	const withLines = true
@@ -223,13 +286,13 @@ func (u *Undo) shrinkForMemory() {
 		}
 
 		newEditorCopies[i] = *(u.editorCopies[srcIndex].Copy(withLines))
-		newEditorLineCopies[i] = u.editorLineCopies[srcIndex]
+		newLineChanges[i] = u.lineChanges[srcIndex]
 		newEditorPositionCopies[i] = u.editorPositionCopies[srcIndex]
 	}
 
 	// Update the undo struct
 	u.editorCopies = newEditorCopies
-	u.editorLineCopies = newEditorLineCopies
+	u.lineChanges = newLineChanges
 	u.editorPositionCopies = newEditorPositionCopies
 	u.index = keepCount % newSize
 	u.count = keepCount
@@ -253,13 +316,23 @@ func (u *Undo) Restore(e *Editor) error {
 	// Decrease count since we're moving backwards
 	u.count--
 
-	// Restore the state from this index
-	if lines := u.editorLineCopies[u.index]; lines != nil {
-		e.RestoreFrom(&u.editorCopies[u.index], lines, u.editorPositionCopies[u.index])
-		return nil
+	lines := make(map[int][]rune, len(u.newestLines))
+	for y, line := range u.newestLines {
+		if line != nil {
+			lines[y] = copyLine(line)
+		}
+	}
+	if u.count > 0 {
+		previous := (u.index + len(u.lineChanges) - 1) % len(u.lineChanges)
+		u.newestLines = u.lineChanges[previous].undo(u.newestLines)
+		u.lineChanges[previous] = lineChange{}
+	} else {
+		u.newestLines = nil
 	}
 
-	return errors.New("no undo state at this index")
+	// Restore the state from this index
+	e.RestoreFrom(&u.editorCopies[u.index], lines, u.editorPositionCopies[u.index])
+	return nil
 }
 
 // Len will return the current number of stored undo snapshots
