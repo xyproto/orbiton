@@ -334,6 +334,11 @@ func modifiedKeyString(code, modifier int) (string, bool) {
 	if modifier < 1 {
 		modifier = 1
 	}
+	if i := code - kittyKeypadFirst; i >= 0 && i < len(kittyKeypadKeys) {
+		code = int(kittyKeypadKeys[i])
+	} else if i -= len(kittyKeypadKeys); i >= 0 && i < len(kittyKeypadNames) {
+		return modifierPrefix(modifier) + kittyKeypadNames[i], true
+	}
 	bits := modifier - 1
 	shift := bits&1 != 0
 	alt := bits&2 != 0
@@ -384,6 +389,8 @@ func unmodifiedKeyString(code int, shift, ctrl bool) (string, bool) {
 		return "c:9", true
 	case 8, 127: // Backspace
 		return "c:" + strconv.Itoa(code), true
+	case 13: // Return
+		return "c:13", true
 	case 27: // Escape
 		return "c:27", true
 	}
@@ -416,6 +423,28 @@ func unmodifiedKeyString(code int, shift, ctrl bool) (string, bool) {
 		return string(r), true
 	}
 	return "", false
+}
+
+var keypadFinals = map[byte]int{
+	'I': 9, 'M': 13, 'X': '=',
+	'j': '*', 'k': '+', 'l': ',', 'm': '-', 'n': '.', 'o': '/',
+	'p': '0', 'q': '1', 'r': '2', 's': '3', 't': '4',
+	'u': '5', 'v': '6', 'w': '7', 'x': '8', 'y': '9',
+}
+
+const (
+	kittyKeypadFirst = 57399
+	kittyKeypadKeys  = "0123456789./*-+\r=,"
+)
+
+var kittyKeypadNames = []string{"←", "→", "↑", "↓", "⇞", "⇟", "⇱", "⇲", "⎀", "⌦"}
+
+func init() {
+	for final, code := range keypadFinals {
+		seq := [3]byte{27, 'O', final}
+		keyCodeLookup[seq] = code
+		keyStringLookup[seq], _ = unmodifiedKeyString(code, false, false)
+	}
 }
 
 // namedKeyFinals maps the final byte of ESC [ 1 ; modifier X and ESC O X to
@@ -602,6 +631,11 @@ func parseFirstKey(buf []byte) (string, int) {
 		}
 		if name, ok := namedKeyFinals[buf[3]]; ok {
 			return modifierPrefix(int(buf[2]-'0')) + name, 4
+		}
+		if code, ok := keypadFinals[buf[3]]; ok {
+			if key, ok := modifiedKeyString(code, int(buf[2]-'0')); ok {
+				return key, 4
+			}
 		}
 		return string(buf[:4]), 4
 	}
