@@ -682,6 +682,14 @@ func (e *Editor) GenerateBuildCommand(c *vt.Canvas, tty *vt.TTY, filename string
 		cmd = exec.Command("nim", "c", sourceFilename)
 		cmd.Dir = sourceDir
 		return cmd, everythingIsFine, nil
+	case mode.Basic:
+		if e.debugMode {
+			cmd = exec.Command("fbc", "-exx", "-x", exeFirstName, sourceFilename)
+		} else {
+			cmd = exec.Command("fbc", "-x", exeFirstName, sourceFilename)
+		}
+		cmd.Dir = sourceDir
+		return cmd, exeExists, nil
 	case mode.ObjectPascal:
 		if e.debugMode {
 			cmd = exec.Command("fpc", "-g", "-gl", sourceFilename)
@@ -1039,6 +1047,8 @@ analyzeOutput:
 		errorMarker = ": Error: "
 	case mode.CS:
 		errorMarker = ": error "
+	case mode.Basic:
+		errorMarker = ") error "
 	case mode.Agda:
 		errorMarker = ","
 	}
@@ -1362,6 +1372,21 @@ analyzeOutput:
 					}
 					return "", buildErr(errorMessage)
 				}
+			} else if e.mode == mode.Basic {
+				where, what, found := strings.Cut(line, errorMarker)
+				errorFilename, lineNumberString, hasLineNumber := strings.Cut(where, "(")
+				if !found || !hasLineNumber {
+					continue
+				}
+				if _, after, ok := strings.Cut(what, ": "); ok {
+					what = after
+				}
+				if baseErrorFilename := filepath.Base(errorFilename); baseErrorFilename != baseFilename {
+					return "", buildErr("in " + baseErrorFilename + ": " + what)
+				}
+				const subtractOne = true
+				e.MoveToIndex(c, status, lineNumberString, "1", subtractOne)
+				return "", buildErr(what)
 			} else if e.mode == mode.CS || e.mode == mode.ObjectPascal {
 				errorMessage = ""
 				if strings.Contains(line, " Error: ") {
