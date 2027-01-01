@@ -78,17 +78,27 @@ func (e *Editor) DrawQuickHelp(c *vt.Canvas, repositionCursorAfterDrawing bool) 
 		canvasBox       = NewCanvasBox(c)
 		art             = welcomeArt
 		artWidth        = uint(0)
-		bottomText      = versionString + ". " + welcomeText
+		bottomLines     = []string{versionString + ". " + welcomeText, closeWelcomeText}
+		padding         = 1
 	)
+	if len(art)+len(bottomLines)+5 > canvasBox.H-2 || ulen([]rune(bottomLines[0]))+6 > uint(canvasBox.W) {
+		art = art[len(art)/2 : len(art)/2+1]
+		bottomLines = []string{versionString, welcomeText, closeWelcomeText}
+		padding = 0
+	}
 	for _, line := range art {
 		artWidth = max(artWidth, ulen([]rune(line)), ulen(titleString))
 	}
-	width := max(ulen([]rune(bottomText)), artWidth)
+	width := artWidth
+	for _, line := range bottomLines {
+		width = max(width, ulen([]rune(line)))
+	}
 	boxW := int(width) + 6
-	boxH := len(art) + 6
+	boxH := len(art) + len(bottomLines) + 2 + 3*padding
 	if boxH > canvasBox.H-2 {
 		art = nil
-		boxH = 6
+		boxH = len(bottomLines) + 2
+		padding = 0
 	}
 	if boxW > canvasBox.W {
 		boxW = canvasBox.W
@@ -110,21 +120,16 @@ func (e *Editor) DrawQuickHelp(c *vt.Canvas, repositionCursorAfterDrawing bool) 
 	e.DrawTitle(bt, c, centerBox, "=[ "+titleString+" ]=", false)
 
 	x := uint(centerBox.X + 3)
-	y := uint(centerBox.Y + 2)
+	y := uint(centerBox.Y + 1 + padding)
 	for _, line := range art {
 		c.Write(x+(width-artWidth)/2, y, edgeColor, backgroundColor, line)
 		y++
 	}
-	if len(art) > 0 {
+	y += uint(padding)
+	for _, line := range bottomLines {
+		c.Write(x+(width-ulen([]rune(line)))/2, y, edgeColor, backgroundColor, line)
 		y++
 	}
-	y++
-
-	versionColor := edgeColor // e.MenuArrowColor
-	welcomeColor := edgeColor // foregroundcolor
-
-	c.Write(x, y, versionColor, backgroundColor, versionString+".")
-	c.Write(x+ulen(versionString)+2, y, welcomeColor, backgroundColor, welcomeText)
 
 	c.HideCursorAndDraw()
 

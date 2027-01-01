@@ -25,6 +25,8 @@ var (
 
 	welcomeText = "Press ctrl-t for help."
 
+	closeWelcomeText = "Press Esc to close this window."
+
 	quickHelpIntroText = `Quick Help
 
 Orbiton is a text editor and a simple IDE + gdb frontend.
