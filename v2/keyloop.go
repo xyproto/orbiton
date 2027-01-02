@@ -661,7 +661,7 @@ func Loop(tty *vt.TTY, fnord FilenameOrData, lineNumber LineNumber, colNumber Co
 					if shouldSettleRedraw() {
 						e.linesMut.Lock()
 						e.WriteCurrentFunctionName(c)
-						c.HideCursorAndDraw()
+						e.drawAndRestoreCursor(c)
 						e.linesMut.Unlock()
 					}
 					continue

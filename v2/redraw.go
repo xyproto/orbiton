@@ -96,6 +96,14 @@ func (e *Editor) FullResetRedraw(c *vt.Canvas, status *StatusBar, drawLines, sho
 	e.pos = savePos
 }
 
+// drawAndRestoreCursor draws the canvas and then restores the cursor, if it should be visible
+func (e *Editor) drawAndRestoreCursor(c *vt.Canvas) {
+	c.HideCursorAndDraw()
+	if !e.blockMode && !notRegularEditingRightNow.Load() {
+		e.PlaceAndEnableCursor(c)
+	}
+}
+
 // RedrawIfNeeded will redraw the text on the canvas if e.redraw is set
 func (e *Editor) RedrawIfNeeded(c *vt.Canvas, shouldHighlight bool) {
 	if e.redraw.Load() {

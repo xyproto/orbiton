@@ -656,7 +656,7 @@ func startQueueWorker() {
 						functionDescription.WriteString(strings.TrimSpace(sanitizeOllamaText(cachedDescription)))
 						descriptionPopupDrawn = false
 						req.editor.DrawFunctionDescriptionContinuous(req.canvas, false)
-						req.canvas.HideCursorAndDraw()
+						req.editor.drawAndRestoreCursor(req.canvas)
 					}
 					continue
 				}
@@ -670,7 +670,7 @@ func startQueueWorker() {
 				processingFunction = req.funcName
 
 				req.editor.WriteCurrentFunctionName(req.canvas)
-				req.canvas.HideCursorAndDraw()
+				req.editor.drawAndRestoreCursor(req.canvas)
 
 				processDescriptionRequest(req)
 
@@ -685,7 +685,7 @@ func startQueueWorker() {
 				}
 
 				req.editor.WriteCurrentFunctionName(req.canvas)
-				req.canvas.HideCursorAndDraw()
+				req.editor.drawAndRestoreCursor(req.canvas)
 			}
 		}
 	}()
@@ -712,7 +712,7 @@ func processDescriptionRequest(req FunctionDescriptionRequest) {
 			req.editor.WriteCurrentFunctionName(req.canvas)
 			descriptionPopupDrawn = false
 			req.editor.DrawFunctionDescriptionContinuous(req.canvas, false)
-			req.canvas.HideCursorAndDraw()
+			req.editor.drawAndRestoreCursor(req.canvas)
 		}
 	} else {
 		// If this is still the current function, clear the ellipsis.
@@ -720,7 +720,7 @@ func processDescriptionRequest(req FunctionDescriptionRequest) {
 			ellipsisX := req.canvas.Width() - 1
 			req.canvas.Write(ellipsisX, 0, req.editor.Foreground, req.editor.Background, " ")
 			req.editor.WriteCurrentFunctionName(req.canvas)
-			req.canvas.HideCursorAndDraw()
+			req.editor.drawAndRestoreCursor(req.canvas)
 		}
 	}
 }
