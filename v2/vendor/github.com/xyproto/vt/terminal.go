@@ -121,10 +121,14 @@ var underAbduco = env.Has("ABDUCO")
 // underZutty is true if running inside the Zutty terminal emulator
 var underZutty = env.Has("ZUTTY_VERSION")
 
+// underKonsole is true if running inside Konsole
+var underKonsole = env.Has("KONSOLE_VERSION")
+
 // syncUpdateSupported is false for terminal emulators that are known to not
 // implement DEC private mode 2026 (synchronized output). Zutty logs a warning
-// for every attempt to set or reset that mode.
-var syncUpdateSupported = !underZutty
+// for every attempt to set or reset that mode. Konsole does not draw the cursor
+// if it is shown right after a synchronized update.
+var syncUpdateSupported = !underZutty && !underKonsole
 
 // multiplexed is true when running inside any known terminal multiplexer
 var multiplexed = underTMUX || underScreen || underDvtm || underAbduco
