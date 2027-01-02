@@ -1,6 +1,6 @@
 #!/bin/sh
 
-DOCKER_TAG='2.75.1'
+DOCKER_TAG='2.75.2'
 
 # Google Cloud
 PROJECT_ID='personal-306017'
